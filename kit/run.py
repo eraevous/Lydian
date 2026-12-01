@@ -2048,7 +2048,10 @@ def _offline_web(text, same_origin, markup):
         # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
         # matching "}" (Codex on #33, 781ce81).
         for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", text):
-            bodies.append(_balanced_body(text, m.end(), "{", "}"))
+            # Balanced with the JS scanner itself, so a "}" in a comment, string or regex literal
+            # doesn't close it (on:click={() => /}/.test(v) && fetch(u)}; Codex on #33, 6de6e66).
+            end = _scan_code(text, m.end(), False, True)[1]
+            bodies.append(text[m.end():max(m.end(), end - 1)])
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
         bodies += [tuple(_html_unescape(v) for v in found) for found in
                    re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]

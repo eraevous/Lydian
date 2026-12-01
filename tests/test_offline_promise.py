@@ -321,7 +321,11 @@ class OfflinePromise(unittest.TestCase):
         # Codex on #33 (781ce81).
         for rel, source in [("src/i.html", '<script data-note=">">fetch("https://evil.example/x")</script>'),
                             ("src/c.svelte", '<button on:click={() => fetch("https://evil.example/x")}>Load</button>'),
-                            ("src/c.svelte", '<button onclick={() => fetch(url)}>Load</button>')]:
+                            ("src/c.svelte", '<button onclick={() => fetch(url)}>Load</button>'),
+                            # Codex on #33 (6de6e66): a "}" in a regex or comment doesn't close it.
+                            ("src/c.svelte", '<button on:click={() => /}/.test(value) && fetch(url)}>x</button>'),
+                            ("src/c.svelte", '<button on:click={() => /* } */ fetch(url)}>x</button>'),
+                            ("src/c.svelte", "<button on:click={() => ('}', fetch(url))}>x</button>")]:
             with self.subTest(source=source):
                 for stale in ("src/i.html", "src/c.svelte"):
                     (self.repo / stale).unlink(missing_ok=True)
