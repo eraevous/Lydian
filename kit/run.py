@@ -1845,7 +1845,7 @@ ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/)*\(
 IMAGE_SET = re.compile(r"(?i)image-set\(")
 
 
-def _balanced_body(text, start):
+def _balanced_body(text, start, open_="(", close=")"):
     """The text from start up to the ")" that closes the "(" just before it, skipping quoted
     strings and nested parentheses (image-set("a(1).png" 1x, type("x") ...); Codex on #33)."""
     depth, i, quote = 1, start, None
@@ -1856,11 +1856,11 @@ def _balanced_body(text, start):
                 i += 1
             elif c == quote:
                 quote = None
-        elif c in "\"'":
+        elif c in "\"'`":
             quote = c
-        elif c == "(":
+        elif c == open_:
             depth += 1
-        elif c == ")":
+        elif c == close:
             depth -= 1
             if not depth:
                 return text[start:i]
@@ -2042,7 +2042,13 @@ def _offline_web(text, same_origin, markup):
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
-        bodies = re.findall(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|$)", text)
+        # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
+        # (<script data-note=">">; Codex on #33, 781ce81).
+        bodies = re.findall(r"(?is)<script\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>(.*?)(?:</script\s*>|$)", text)
+        # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
+        # matching "}" (Codex on #33, 781ce81).
+        for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", text):
+            bodies.append(_balanced_body(text, m.end(), "{", "}"))
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
         bodies += [tuple(_html_unescape(v) for v in found) for found in
                    re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]

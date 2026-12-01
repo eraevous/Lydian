@@ -317,6 +317,18 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/s.css").unlink()
         self.assertEqual(self.clean("src/app.js", 'import x from"./local.js";\n'), 1)
 
+    def test_script_tag_attributes_and_svelte_handlers(self):
+        # Codex on #33 (781ce81).
+        for rel, source in [("src/i.html", '<script data-note=">">fetch("https://evil.example/x")</script>'),
+                            ("src/c.svelte", '<button on:click={() => fetch("https://evil.example/x")}>Load</button>'),
+                            ("src/c.svelte", '<button onclick={() => fetch(url)}>Load</button>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        (self.repo / "src/c.svelte").unlink()
+        self.assertEqual(self.clean("src/c.svelte", '<button on:click={() => load("x")}>Load</button>\n'), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
