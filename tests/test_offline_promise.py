@@ -210,6 +210,10 @@ class OfflinePromise(unittest.TestCase):
         self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url cdn.example.com", "reason": "logo"}]
         self.assertEqual(self.run_module(), 1)
 
+    def test_control_references_are_whole_references_only(self):
+        # Codex on #33 (40a7697): "&Tab" needs ";", and "&#100;" is "d", not a line break.
+        self.assertEqual(self.clean("src/i.html", '<img src="&Tab//cdn.example.com/x"><img src="a&#100;//cdn.example.com/x">\n'), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

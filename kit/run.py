@@ -1897,7 +1897,12 @@ def _absolute_urls(text):
     decoded = html.unescape(text)
     # An encoded tab or line break sits inside the value (an unquoted one too), never between
     # attributes: drop it before decoding (<img src=h&#9;ttps://x>; Codex on #33, 4a2ff12).
-    quiet = html.unescape(re.sub(r"(?i)&(?:#0*(?:9|10|13)|#x0*(?:9|a|d)|tab|newline);?", "", text))
+    # Whole references only: a numeric one with all its digits, a named one with its exact case and
+    # its ";" (&Tab without ";" stays text; &#100; isn't &#10; — Codex on #33, 40a7697).
+    def control(m):
+        value = int(m.group(1), 10) if m.group(1) else int(m.group(2), 16) if m.group(2) else None
+        return "" if value in (9, 10, 13) or m.group(3) else m.group(0)
+    quiet = html.unescape(re.sub(r"&#([0-9]+);?|&#[xX]([0-9A-Fa-f]+);?|&(Tab|NewLine);", control, text))
     views = (text, decoded, quiet, _css_unescape(text), _css_unescape(decoded), _css_unescape(quiet))
     found = []
     # Only inside quoted values: unquoted ones end at whitespace, which must stay a delimiter
