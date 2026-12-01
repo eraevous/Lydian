@@ -1827,6 +1827,7 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 URL_HOST = r"(?:https?:)?[/\\]{2}([^/\\\"'`\s>?#)]+)"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
+SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*\\?[\"']([^\"']*)[\"']")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 ABSOLUTE_IMPORT = re.compile(r"(?<![\w.$])(?:import\s*\(\s*|import\s+|from\s+)[\"'`]\s*" + URL_HOST)
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
@@ -1882,15 +1883,23 @@ def _literal_values(text):
 
 
 def _absolute_urls(text):
-    return [f"absolute-url {m.group(1).lower()}"
-            for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
+    found = [f"absolute-url {m.group(1).lower()}"
+             for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
+    # srcset lists several candidates; any of them can load (Codex on #33).
+    for m in SRCSET.finditer(text):
+        for candidate in m.group(1).split(","):
+            host = re.match(r"\s*" + URL_HOST, candidate)
+            if host:
+                found.append(f"absolute-url {host.group(1).lower()}")
+    return found
 
 
 def _offline_script(text, same_origin):
     code = code_only(text, False)
     found = []
     literals = None
-    for m in re.finditer(r"(?<![\w$.])(?:window\s*\.\s*|self\s*\.\s*|globalThis\s*\.\s*)?fetch\s*\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+    # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
+    for m in re.finditer(r"(?<![\w$.?])(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
         if same_origin and m.group(2):
             literals = literals if literals is not None else _literal_values(text)
             values = literals.get(int(m.group(2), 16), set())
@@ -1898,7 +1907,9 @@ def _offline_script(text, same_origin):
             # must also pin the path, so the concatenation can't spell "//host" or "api:x".
             safe = SAFE_PREFIX if m.group(3) == "+" else None
             # Interpolated templates never reach here: their emptied form isn't a bare digest.
-            if values and not any(NOT_RELATIVE.search(v) or "${" in v or (safe and not safe.search(v))
+            # Quotes are already unescaped, so a backslash left is an escape JS would decode
+            # ('https\x3a//host'): fail closed rather than classify the spelling (Codex on #33).
+            if values and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or (safe and not safe.search(v))
                                   for v in values):
                 continue
         found.append("fetch")
@@ -1913,7 +1924,8 @@ def _offline_web(text, same_origin, markup):
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
         bodies = re.findall(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|$)", text)
-        bodies += re.findall(r"(?is)\bon[a-z]+\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", text)
+        # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
+        bodies += re.findall(r"(?is)\bon[a-z]+\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:

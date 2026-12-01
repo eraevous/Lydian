@@ -158,6 +158,21 @@ class OfflinePromise(unittest.TestCase):
             with self.subTest(source=source):
                 self.flags(rel, source + "\n", "absolute-url cdn.example.com")
 
+    def test_codex_review_forms(self):
+        # Codex on #33: escaped schemes, srcset's later candidates, unquoted handlers, optional chaining.
+        self.config["same_origin_fetch"] = True
+        for rel, source, what in [("src/app.js", "fetch('https\\x3a//evil.example/x');", "fetch"),
+                                  ("src/app.js", "fetch('\\u002f/evil.example/x');", "fetch"),
+                                  ("src/i.html", '<img src="a.png" srcset="a.png 1x, https://cdn.example.com/b.png 2x">',
+                                   "absolute-url cdn.example.com"),
+                                  ("src/i.html", "<body onload=fetch(url)>", "fetch"),
+                                  ("src/app.js", "globalThis.fetch?.('https://evil.example/x');", "fetch"),
+                                  ("src/app.js", "window?.fetch('https://evil.example/x');", "fetch")]:
+            with self.subTest(source=source):
+                self.flags(rel, source + "\n", what)
+        (self.repo / "src/app.js").unlink()
+        self.assertEqual(self.clean("src/i.html", '<img srcset="a.png 1x, b.png 2x"><body onload=init()>\n'), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

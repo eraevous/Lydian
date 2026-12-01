@@ -12,7 +12,7 @@ with:
   kit_ref: main                                                   # which kit code and suites it checks out
 ```
 
-The workflow file comes from the `uses:` ref. The kit (`kit/run.py`), the suites (fingerprints, allowed skips, policies) and the Telosmith pin come from a second checkout at `kit_ref`, because a reusable workflow can't reliably read its own ref. Nothing checks that the two agree. And `kit_ref` defaults to `main` in `kairos-checks.yml`, so a caller that pins `uses:` to a SHA but leaves `kit_ref` out still runs the kit and suites from `main`, silently.
+The workflow file, and with it the Telosmith pin (hard-coded in that file's Telosmith checkout), comes from the `uses:` ref. The kit (`kit/run.py`) and the suites (fingerprints, allowed skips, policies) come from a second checkout at `kit_ref`, because a reusable workflow can't reliably read its own ref. Nothing checks that the two agree. And `kit_ref` defaults to `main` in `kairos-checks.yml`, so a caller that pins `uses:` to a SHA but leaves `kit_ref` out still runs the kit and suites from `main`, silently.
 
 ## What pinning would take
 
@@ -33,7 +33,7 @@ The workflow file comes from the `uses:` ref. The kit (`kit/run.py`), the suites
 ## What doesn't change
 
 - **The required check name:** `checks / kairos-checks`. Rulesets need no edit.
-- **The Telosmith pin:** it stays inside `kairos-checks.yml`, so it follows whichever Lydian revision a caller pins.
+- **The Telosmith pin:** it stays inside `kairos-checks.yml`, so it follows the caller's `uses:` ref. In a half-bump it moves with the workflow file, not with the kit.
 - **The read-only token and credential-free checkouts:** both are in the workflow file, so they come with any pin.
 - **Rollback (already in the README):** pin one caller to a full SHA while a bad change is reverted. That still works without pinning everyone.
 
