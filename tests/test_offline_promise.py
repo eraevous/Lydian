@@ -193,6 +193,8 @@ class OfflinePromise(unittest.TestCase):
                                   ("src/i.html", '<div style="background:url(https\\3a &#47;&#47;cdn.example.com/x)"></div>',
                                    "absolute-url cdn.example.com"),
                                   ("src/i.html", '<img src="h&#9;ttps://cdn.example.com/x">', "absolute-url cdn.example.com"),
+                                  ("src/i.html", "<img src=h&#9;ttps://cdn.example.com/x>", "absolute-url cdn.example.com"),
+                                  ("src/i.html", "<img src=h&NewLine;ttps://cdn.example.com/x>", "absolute-url cdn.example.com"),
                                   ("src/main.go", 'package main\n// This /* is a line comment.\nimport "net/http"\n'
                                    '// End */.\nfunc f() { http.Get("x") }\n', "http.Get")]:
             with self.subTest(source=source):

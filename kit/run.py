@@ -1895,7 +1895,10 @@ def _absolute_urls(text):
     # Decoders compose (an inline style is HTML-decoded, then CSS-decoded), and a URL parser drops
     # tabs and line breaks (h&#9;ttps://; Codex on #33, b25e067).
     decoded = html.unescape(text)
-    views = (text, decoded, _css_unescape(text), _css_unescape(decoded))
+    # An encoded tab or line break sits inside the value (an unquoted one too), never between
+    # attributes: drop it before decoding (<img src=h&#9;ttps://x>; Codex on #33, 4a2ff12).
+    quiet = html.unescape(re.sub(r"(?i)&(?:#0*(?:9|10|13)|#x0*(?:9|a|d)|tab|newline);?", "", text))
+    views = (text, decoded, quiet, _css_unescape(text), _css_unescape(decoded), _css_unescape(quiet))
     found = []
     # Only inside quoted values: unquoted ones end at whitespace, which must stay a delimiter
     # (<img src=https://x\nalt=y>; Codex on #33, fedda3a).
