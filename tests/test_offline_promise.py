@@ -247,6 +247,7 @@ class OfflinePromise(unittest.TestCase):
     def test_unquoted_srcset(self):
         # Codex security review on #33 (c2b0d8f).
         self.flags("src/i.html", "<img srcset=local.png&#32;1x,https://cdn.example.com/x&#32;2x>\n", "absolute-url cdn.example.com")
+        self.flags("src/i.html", "<img srcset=local.png&#32;1x&#44;https://cdn.example.com/x&#32;2x>\n", "absolute-url cdn.example.com")
         self.assertEqual(self.clean("src/i.html", "<img srcset=a.png&#32;1x,b.png&#32;2x>\n"), 1)
 
     def test_relative_prefix_concatenation(self):

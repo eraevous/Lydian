@@ -1935,7 +1935,10 @@ def _absolute_urls_raw(text):
              for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
     # srcset lists several candidates; any of them can load (Codex on #33).
     for m in SRCSET.finditer(text):
-        for candidate in (m.group(1) if m.group(1) is not None else m.group(2)).split(","):
+        # Extracted whole from the raw markup, then decoded, so &#44; separates and &#32; doesn't
+        # end the value (Codex on #33, cbeff81).
+        value = html.unescape(m.group(1) if m.group(1) is not None else m.group(2))
+        for candidate in value.split(","):
             host = re.match(r"\s*" + URL_HOST, candidate)
             if host:
                 found.append(f"absolute-url {host.group(1).lower()}")
