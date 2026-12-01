@@ -1899,7 +1899,8 @@ def _offline_script(text, same_origin):
     found = []
     literals = None
     # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
-    for m in re.finditer(r"(?<![\w$.?])(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+    # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
+    for m in re.finditer(r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
         if same_origin and m.group(2):
             literals = literals if literals is not None else _literal_values(text)
             values = literals.get(int(m.group(2), 16), set())

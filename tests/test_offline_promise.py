@@ -167,7 +167,9 @@ class OfflinePromise(unittest.TestCase):
                                    "absolute-url cdn.example.com"),
                                   ("src/i.html", "<body onload=fetch(url)>", "fetch"),
                                   ("src/app.js", "globalThis.fetch?.('https://evil.example/x');", "fetch"),
-                                  ("src/app.js", "window?.fetch('https://evil.example/x');", "fetch")]:
+                                  ("src/app.js", "window?.fetch('https://evil.example/x');", "fetch"),
+                                  ("src/app.js", "online?fetch('https://evil.example/x'):null;", "fetch"),
+                                  ("src/app.js", "cached??fetch('https://evil.example/x');", "fetch")]:
             with self.subTest(source=source):
                 self.flags(rel, source + "\n", what)
         (self.repo / "src/app.js").unlink()
