@@ -1827,12 +1827,16 @@ NOT_RELATIVE = re.compile(r"^\s*(?:[A-Za-z][\w+.-]*:|[/\\]{2})")
 URL_CONTROLS = re.compile(r"[\x00-\x20\x7f]")
 SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 # Two or more separators: a URL parser reads ///host as //host (Codex security review on #33).
-URL_HOST = r"(?:https?:)?[/\\]{2,}([^/\\\"'`\s>?#)]+)"
+# A special scheme takes any number of separators (http:/host and http:host resolve to
+# http://host against another scheme's base; Codex security review on #33, bc44b3c).
+URL_HOST = r"(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
-SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?[\"']([^\"']*)[\"']|([^\s\"'>]+))")
+# Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
+# security review on #33, bc44b3c).
+SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 ABSOLUTE_IMPORT = re.compile(r"(?<![\w.$])(?:import\s*\(\s*|import\s+|from\s+)[\"'`]\s*" + URL_HOST)
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
@@ -1943,7 +1947,8 @@ def _srcset_urls(text):
     # drops tabs and line breaks, so they go too.
     found = []
     for m in SRCSET.finditer(text):
-        value = re.sub(r"[\t\n\r]", "", html.unescape(m.group(1) if m.group(1) is not None else m.group(2)))
+        raw = next(g for g in m.groups() if g is not None)
+        value = re.sub(r"[\t\n\r]", "", html.unescape(raw))
         for candidate in value.split(","):
             host = re.match(r"\s*" + URL_HOST, candidate)
             if host:
@@ -2016,7 +2021,9 @@ def _offline_go(text):
     spec = r"(?:([\w.]+)[ \t]+)?(\"[^\"\n]*\"|`[^`\n]*`)"
     specs = re.findall(r"(?m)^[ \t]*import[ \t]+" + spec, bare)
     for block in re.findall(r"(?ms)^[ \t]*import[ \t]*\((.*?)\)", bare):
-        specs += re.findall(r"(?m)^[ \t]*" + spec, block)
+        # Every spec, including ones after a ";" on the same line (Codex security review on #33).
+        for piece in re.split(r"[;\n]", block):
+            specs += re.findall(r"^[ \t]*" + spec, piece)
     # An escape in an import path ("net\x2fhttp") is legal Go but has no ordinary use: fail closed
     # rather than decode Go strings here (Codex security review on #33, 367ac4d).
     if any(literal.startswith('"') and "\\" in literal for _, literal in specs):

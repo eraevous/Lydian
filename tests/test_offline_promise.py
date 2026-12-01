@@ -252,6 +252,18 @@ class OfflinePromise(unittest.TestCase):
         # Decoded once: &amp;sol; is the text "&sol;", a relative path (Codex on #33, aa4c16c).
         self.assertEqual(self.clean("src/i.html", '<img srcset="&amp;sol;&amp;sol;cdn.example.com/x 1x">\n'), 1)
 
+    def test_single_separator_quotes_and_go_semicolons(self):
+        # Codex security review on #33 (bc44b3c).
+        for rel, source, what in [("src/i.html", '<img src="http:/cdn.example.com/x">', "absolute-url cdn.example.com"),
+                                  ("src/s.css", "body{background:url(https:cdn.example.com/x)}", "absolute-url cdn.example.com"),
+                                  ("src/i.html", "<img srcset=\"local'file.png 1x, https://cdn.example.com/x 2x\">", "absolute-url cdn.example.com"),
+                                  ("src/i.html", "<img srcset='local\"file.png 1x, https://cdn.example.com/x 2x'>", "absolute-url cdn.example.com"),
+                                  ("src/main.go", 'package main\nimport ("fmt"; h "net/http")\nfunc f() { h.Get("x"); fmt.Println() }\n', "http.Get")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/main.go", "src/s.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
