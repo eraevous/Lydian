@@ -233,6 +233,15 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/main.go", 'package main\nimport (\n\t"fmt"\n\t"strings"\n)\n'
                                     'func f() string {\n\treturn "hello\\n"\n}\nvar xs = []string{\n\t"a\\tb",\n}\n'), 1)
 
+    def test_aliases_and_vue_handlers(self):
+        # Codex on #33 (f69169a): an aliased module, and Vue's @click / v-on: handlers.
+        self.flags("src/a.py", "import asyncio as aio\naio.open_connection('h', 80)\n", "asyncio.open_connection")
+        self.flags("src/a.py", "from urllib import request as r\n", "urllib.request")
+        (self.repo / "src/a.py").write_text("x = 1\n")
+        self.flags("src/c.vue", "<template><button @click=\"fetch('https://evil.example/x')\">x</button></template>\n", "fetch")
+        self.flags("src/c.vue", "<template><button v-on:click.prevent='fetch(u)'>x</button></template>\n", "fetch")
+        self.assertEqual(self.clean("src/c.vue", "<template><button @click=\"load()\">x</button></template>\n"), 2)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

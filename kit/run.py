@@ -1844,6 +1844,16 @@ def _offline_python(text):
     except (SyntaxError, ValueError):
         return ["can't parse (fails closed)"]
     names = []
+    # Local names bound by imports, so an alias resolves to its module (import asyncio as aio;
+    # aio.open_connection(...); Codex on #33, f69169a).
+    bound = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                bound[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for a in node.names:
+                bound[a.asname or a.name] = f"{node.module}.{a.name}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names += [a.name for a in node.names]
@@ -1861,7 +1871,7 @@ def _offline_python(text):
                 parts.append(cur.attr)
                 cur = cur.value
             if isinstance(cur, ast.Name):
-                dotted = ".".join([cur.id] + parts[::-1])
+                dotted = ".".join([bound.get(cur.id, cur.id)] + parts[::-1])
                 # Only dotted forbidden names (urllib.request, asyncio.open_connection): a bare
                 # attribute named "socket" on some object is not the module.
                 names += [f for f in OFFLINE_PY_FORBIDDEN if "." in f and (dotted == f or dotted.startswith(f + "."))]
@@ -1967,7 +1977,7 @@ def _offline_web(text, same_origin, markup):
         bodies = re.findall(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|$)", text)
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
         bodies += [tuple(html.unescape(v) for v in found) for found in
-                   re.findall(r"(?is)\bon[a-z]+\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
+                   re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:
