@@ -202,6 +202,12 @@ class OfflinePromise(unittest.TestCase):
         self.config["same_origin_fetch"] = False
         self.flags("src/app.js", "(fetch)('/api');\n", "fetch")
 
+    def test_unquoted_attribute_keeps_its_delimiter(self):
+        # Codex on #33 (fedda3a): the allow line for the real host must be enough.
+        self.write("src/i.html", "<img src=https://cdn.example.com\nalt=logo>\n")
+        self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url cdn.example.com", "reason": "logo"}]
+        self.assertEqual(self.run_module(), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

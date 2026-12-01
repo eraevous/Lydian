@@ -1897,7 +1897,11 @@ def _absolute_urls(text):
     decoded = html.unescape(text)
     views = (text, decoded, _css_unescape(text), _css_unescape(decoded))
     found = []
-    for view in dict.fromkeys(views + tuple(re.sub(r"[\t\n\r]", "", v) for v in views)):
+    # Only inside quoted values: unquoted ones end at whitespace, which must stay a delimiter
+    # (<img src=https://x\nalt=y>; Codex on #33, fedda3a).
+    def squeeze(v):
+        return re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: re.sub(r"[\t\n\r]", "", m.group(0)), v)
+    for view in dict.fromkeys(views + tuple(squeeze(v) for v in views)):
         found += _absolute_urls_raw(view)
     return found
 
