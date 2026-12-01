@@ -1869,7 +1869,10 @@ def _offline_python(text):
                 and isinstance(node.args[0].value, str):
             func = node.func
             called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-            if called in ("__import__", "import_module"):
+            # Through any alias too (from importlib import import_module as im; Codex security review
+            # on #33, f8ed6d4).
+            targets = bound.get(func.id, set()) if isinstance(func, ast.Name) else set()
+            if called in ("__import__", "import_module") or targets & {"importlib.import_module", "builtins.__import__"}:
                 names.append(node.args[0].value)
         elif isinstance(node, ast.Attribute):
             parts, cur = [], node
@@ -1924,6 +1927,10 @@ def _absolute_urls(text):
         return "" if value in (9, 10, 13) or m.group(3) else m.group(0)
     quiet = html.unescape(re.sub(r"&#([0-9]+);?|&#[xX]([0-9A-Fa-f]+);?|&(Tab|NewLine);", control, text))
     views = (text, decoded, quiet, _css_unescape(text), _css_unescape(decoded), _css_unescape(quiet))
+    # A URL parser strips leading and trailing C0 controls and spaces, and HTML never splits on the
+    # other controls, so dropping them can't join two attributes (\x01https://; Codex security review
+    # on #33, f8ed6d4).
+    views += tuple(re.sub(r"[\x00-\x08\x0b\x0e-\x1f\x7f]", "", v) for v in views)
     found = []
     # Only inside quoted values: unquoted ones end at whitespace, which must stay a delimiter
     # (<img src=https://x\nalt=y>; Codex on #33, fedda3a).
@@ -2019,7 +2026,9 @@ def _offline_go(text):
     # block, so an ordinary string elsewhere (return "hello\\n") is never read as one (Codex on
     # #33, d8d1090). Either Go string form counts: "net/http" or `net/http`.
     spec = r"(?:([\w.]+)[ \t]+)?(\"[^\"\n]*\"|`[^`\n]*`)"
-    specs = re.findall(r"(?m)^[ \t]*import[ \t]+" + spec, bare)
+    # Every declaration, including one after a ";" on the same line (Codex security review on #33).
+    specs = [found_spec for piece in re.split(r"[;\n]", bare)
+             for found_spec in re.findall(r"^[ \t]*import[ \t]+" + spec, piece)]
     for block in re.findall(r"(?ms)^[ \t]*import[ \t]*\((.*?)\)", bare):
         # Every spec, including ones after a ";" on the same line (Codex security review on #33).
         for piece in re.split(r"[;\n]", block):

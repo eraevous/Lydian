@@ -264,6 +264,17 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", what)
 
+    def test_controls_importer_aliases_and_go_declarations(self):
+        # Codex security review on #33 (f8ed6d4).
+        for rel, source, what in [("src/i.html", '<img src="\x01https://cdn.example.com/x">', "absolute-url cdn.example.com"),
+                                  ("src/a.py", "from importlib import import_module as im\ns = im('socket')\n", "socket"),
+                                  ("src/a.py", "from builtins import __import__ as imp\ns = imp('socket')\n", "socket"),
+                                  ("src/main.go", 'package main\nimport "fmt"; import h "net/http"\nfunc f() { h.Get("x"); fmt.Println() }\n', "http.Get")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/main.go", "src/a.py"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
