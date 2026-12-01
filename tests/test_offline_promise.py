@@ -175,6 +175,26 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/app.js").unlink()
         self.assertEqual(self.clean("src/i.html", '<img srcset="a.png 1x, b.png 2x"><body onload=init()>\n'), 1)
 
+    def test_codex_security_review_forms(self):
+        # Codex security review on #33 (31d89b6): HTML references, URL controls, Go import comments,
+        # CSS escapes, parenthesized callees.
+        self.config["same_origin_fetch"] = True
+        for rel, source, what in [("src/i.html", "<body onload=\"fetch&#40;&#39;https://evil.example/x&#39;&#41;\">", "fetch"),
+                                  ("src/i.html", '<img src="https&#58;//cdn.example.com/x">', "absolute-url cdn.example.com"),
+                                  ("src/app.js", "fetch('\x01https://evil.example/x');", "fetch"),
+                                  ("src/app.js", "fetch('h\tttps://evil.example/x');", "fetch"),
+                                  ("src/main.go", 'package main\nimport h /* client */ "net/http"\nfunc f() { h.Get("x") }\n', "http.Get"),
+                                  ("src/s.css", "body{background:url(https\\3a //cdn.example.com/x)}", "absolute-url cdn.example.com"),
+                                  ("src/s.css", "body{background:url(\\2f\\2f cdn.example.com/x)}", "absolute-url cdn.example.com"),
+                                  ("src/app.js", "(fetch)('https://evil.example/x');", "fetch"),
+                                  ("src/app.js", "(globalThis.fetch)('/api');", "fetch")]:
+            with self.subTest(source=source):
+                for stale in ("src/app.js", "src/i.html", "src/main.go", "src/s.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+        self.config["same_origin_fetch"] = False
+        self.flags("src/app.js", "(fetch)('/api');\n", "fetch")
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

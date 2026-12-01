@@ -14,6 +14,7 @@ import argparse
 import ast
 import glob
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -1823,6 +1824,7 @@ OFFLINE_JS_APIS = ("XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon")
 OFFLINE_KEYS = {"paths", "allow", "same_origin_fetch"}
 # An absolute or protocol-relative URL: a scheme ("https:", "http:evil"), or two slashes either way.
 NOT_RELATIVE = re.compile(r"^\s*(?:[A-Za-z][\w+.-]*:|[/\\]{2})")
+URL_CONTROLS = re.compile(r"[\x00-\x20\x7f]")
 SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 URL_HOST = r"(?:https?:)?[/\\]{2}([^/\\\"'`\s>?#)]+)"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
@@ -1882,7 +1884,21 @@ def _literal_values(text):
     return by_digest
 
 
+def _css_unescape(text):
+    return re.sub(r"\\([0-9A-Fa-f]{1,6})[ \t\n\r\f]?|\\(.)",
+                  lambda m: chr(min(int(m.group(1), 16), 0x10FFFF) or 0xFFFD) if m.group(1) else m.group(2), text)
+
+
 def _absolute_urls(text):
+    # The raw spelling, and the text as an HTML parser and a CSS tokenizer would decode it
+    # (https&#58;// and https\3a //; Codex security review on #33).
+    found = []
+    for view in dict.fromkeys((text, html.unescape(text), _css_unescape(text))):
+        found += _absolute_urls_raw(view)
+    return found
+
+
+def _absolute_urls_raw(text):
     found = [f"absolute-url {m.group(1).lower()}"
              for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
     # srcset lists several candidates; any of them can load (Codex on #33).
@@ -1910,9 +1926,16 @@ def _offline_script(text, same_origin):
             # Interpolated templates never reach here: their emptied form isn't a bare digest.
             # Quotes are already unescaped, so a backslash left is an escape JS would decode
             # ('https\x3a//host'): fail closed rather than classify the spelling (Codex on #33).
-            if values and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or (safe and not safe.search(v))
+            # A URL parser drops tabs, newlines and leading controls ('\x01https:', 'h\ttps:'), so
+            # any control character fails closed too (Codex security review on #33).
+            if values and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or URL_CONTROLS.search(v)
+                                  or (safe and not safe.search(v))
                                   for v in values):
                 continue
+        found.append("fetch")
+    # (fetch)(...) and (globalThis.fetch)(...): grouping leaves a direct call (Codex security review
+    # on #33). Always flagged, same_origin_fetch or not.
+    if re.search(r"\(\s*(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*\)\s*(?:\?\.\s*)?\(", code):
         found.append("fetch")
     for api in OFFLINE_JS_APIS:
         if re.search(r"(?<![\w$])" + api + r"(?![\w$])", code):
@@ -1926,7 +1949,8 @@ def _offline_web(text, same_origin, markup):
     if markup:
         bodies = re.findall(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|$)", text)
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
-        bodies += re.findall(r"(?is)\bon[a-z]+\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)
+        bodies += [tuple(html.unescape(v) for v in found) for found in
+                   re.findall(r"(?is)\bon[a-z]+\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:
@@ -1939,7 +1963,11 @@ def _offline_web(text, same_origin, markup):
 def _offline_go(text):
     code = code_only(text, False)
     found = []
-    imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?\"(net/http|net)\"", text)
+    # Comments may sit inside an import spec (import h /* x */ "net/http"; Codex security review on
+    # #33): drop them first, keeping line breaks.
+    bare = re.sub(r"/\*.*?\*/", lambda m: " " + "\n" * m.group(0).count("\n"), text, flags=re.S)
+    bare = re.sub(r"//[^\n]*", "", bare)
+    imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?\"(net/http|net)\"", bare)
     aliases = {"net/http": set(), "net": set()}
     for alias, path in imports:
         alias = alias.strip()
@@ -2022,7 +2050,7 @@ def offline_promise(root, config, policy):
                                  lower.endswith(OFFLINE_MARKUP_EXT))
         elif lower.endswith(OFFLINE_CSS_EXT):
             text = path.read_text(encoding="utf-8", errors="replace")
-            found = [f"absolute-url {m.group(1).lower()}" for m in ABSOLUTE_CSS.finditer(text)]
+            found = _absolute_urls(text)
         elif lower.endswith(".go"):
             found = _offline_go(path.read_text(encoding="utf-8", errors="replace"))
         else:
