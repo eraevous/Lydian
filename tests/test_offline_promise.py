@@ -228,6 +228,11 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", what)
 
+    def test_go_escaped_strings_outside_imports_pass(self):
+        # Codex on #33 (d8d1090): only import specs are checked for escapes.
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport (\n\t"fmt"\n\t"strings"\n)\n'
+                                    'func f() string {\n\treturn "hello\\n"\n}\nvar xs = []string{\n\t"a\\tb",\n}\n'), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

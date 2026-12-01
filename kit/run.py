@@ -1986,12 +1986,18 @@ def _offline_go(text):
     bare = re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`|//[^\n]*|/\*.*?\*/',
                   lambda m: m.group(0) if m.group(0)[0] in '"`' else " " + "\n" * m.group(0).count("\n"),
                   text, flags=re.S)
-    # Either Go string form: "net/http" or `net/http` (Codex security review on #33).
-    imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?[\"`](net/http|net)[\"`]", bare)
+    # Import specs only: a single "import [name] path" line, or a line inside an "import ( ... )"
+    # block, so an ordinary string elsewhere (return "hello\\n") is never read as one (Codex on
+    # #33, d8d1090). Either Go string form counts: "net/http" or `net/http`.
+    spec = r"(?:([\w.]+)[ \t]+)?(\"[^\"\n]*\"|`[^`\n]*`)"
+    specs = re.findall(r"(?m)^[ \t]*import[ \t]+" + spec, bare)
+    for block in re.findall(r"(?ms)^[ \t]*import[ \t]*\((.*?)\)", bare):
+        specs += re.findall(r"(?m)^[ \t]*" + spec, block)
     # An escape in an import path ("net\x2fhttp") is legal Go but has no ordinary use: fail closed
     # rather than decode Go strings here (Codex security review on #33, 367ac4d).
-    if re.search(r'(?m)^\s*(?:import\s+)?(?:[\w.]+\s+)?"[^"\n]*\\', bare):
+    if any(literal.startswith('"') and "\\" in literal for _, literal in specs):
         found.append("escaped import path")
+    imports = [(alias, literal[1:-1]) for alias, literal in specs if literal[1:-1] in ("net/http", "net")]
     aliases = {"net/http": set(), "net": set()}
     for alias, path in imports:
         alias = alias.strip()
