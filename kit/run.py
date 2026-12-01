@@ -1845,15 +1845,15 @@ def _offline_python(text):
         return ["can't parse (fails closed)"]
     names = []
     # Local names bound by imports, so an alias resolves to its module (import asyncio as aio;
-    # aio.open_connection(...); Codex on #33, f69169a).
+    # aio.open_connection(...); Codex on #33, f69169a). Each name keeps all its bindings.
     bound = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                bound[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+                bound.setdefault(a.asname or a.name.split(".")[0], set()).add(a.name if a.asname else a.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             for a in node.names:
-                bound[a.asname or a.name] = f"{node.module}.{a.name}"
+                bound.setdefault(a.asname or a.name, set()).add(f"{node.module}.{a.name}")
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names += [a.name for a in node.names]
@@ -1871,10 +1871,13 @@ def _offline_python(text):
                 parts.append(cur.attr)
                 cur = cur.value
             if isinstance(cur, ast.Name):
-                dotted = ".".join([bound.get(cur.id, cur.id)] + parts[::-1])
-                # Only dotted forbidden names (urllib.request, asyncio.open_connection): a bare
-                # attribute named "socket" on some object is not the module.
-                names += [f for f in OFFLINE_PY_FORBIDDEN if "." in f and (dotted == f or dotted.startswith(f + "."))]
+                # Every binding the name has anywhere in the file, not the last one: scopes can
+                # rebind it (Codex security review on #33, 484435f).
+                for root in bound.get(cur.id, set()) | {cur.id}:
+                    dotted = ".".join([root] + parts[::-1])
+                    # Only dotted forbidden names (urllib.request, asyncio.open_connection): a bare
+                    # attribute named "socket" on some object is not the module.
+                    names += [f for f in OFFLINE_PY_FORBIDDEN if "." in f and (dotted == f or dotted.startswith(f + "."))]
     found = []
     for name in names:
         for f in OFFLINE_PY_FORBIDDEN:

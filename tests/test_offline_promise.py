@@ -237,6 +237,8 @@ class OfflinePromise(unittest.TestCase):
         # Codex on #33 (f69169a): an aliased module, and Vue's @click / v-on: handlers.
         self.flags("src/a.py", "import asyncio as aio\naio.open_connection('h', 80)\n", "asyncio.open_connection")
         self.flags("src/a.py", "from urllib import request as r\n", "urllib.request")
+        self.flags("src/a.py", "def f():\n    import asyncio as aio\n    aio.open_connection('h', 80)\n"
+                   "def g():\n    import math as aio\n    return aio.pi\n", "asyncio.open_connection")
         (self.repo / "src/a.py").write_text("x = 1\n")
         self.flags("src/c.vue", "<template><button @click=\"fetch('https://evil.example/x')\">x</button></template>\n", "fetch")
         self.flags("src/c.vue", "<template><button v-on:click.prevent='fetch(u)'>x</button></template>\n", "fetch")
