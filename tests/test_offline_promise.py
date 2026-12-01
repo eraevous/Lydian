@@ -1,0 +1,280 @@
+"""offline-promise: each network use it must flag under a declared offline path, and clean decoys it must not.
+
+Handoff HO-LYD-20261201-HRJ7 (trust-boundaries row 31). Generalises the static half of Fathom's
+tests/test_offline.py: forbidden network imports with a scoped exception, and generated HTML that
+loads nothing from outside. The runtime half (socket denial in a fresh process) stays in Fathom.
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("kit_run_offline", ROOT / "kit/run.py")
+kit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kit)
+
+POLICY = {"optional": True}
+
+
+class OfflinePromise(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name) / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        self.config = {"paths": ["src"]}
+
+    def write(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def run_module(self):
+        return kit.offline_promise(self.repo.resolve(), self.config, POLICY)
+
+    def flags(self, rel, text, *needles):
+        self.write(rel, text)
+        with self.assertRaises(kit.KitError) as caught:
+            self.run_module()
+        for needle in needles:
+            self.assertIn(needle, str(caught.exception))
+        return str(caught.exception)
+
+    def clean(self, rel, text):
+        self.write(rel, text)
+        return self.run_module()
+
+    # --- Python: imports and calls -------------------------------------------------------------
+
+    def test_python_network_imports_fail(self):
+        for source, what in [("import socket\n", "socket"), ("import requests\n", "requests"),
+                             ("import httpx as h\n", "httpx"), ("from aiohttp import ClientSession\n", "aiohttp"),
+                             ("import urllib.request\n", "urllib.request"), ("from urllib import request\n", "urllib.request"),
+                             ("from http import client\n", "http.client"), ("import http.client as hc\n", "http.client"),
+                             ("from asyncio import open_connection\n", "asyncio.open_connection")]:
+            with self.subTest(source=source):
+                self.flags("src/a.py", source, "src/a.py", what)
+
+    def test_python_dynamic_import_and_dotted_use_fail(self):
+        self.flags("src/a.py", "mod = __import__('socket')\n", "socket")
+        self.flags("src/a.py", "import importlib\nm = importlib.import_module('requests')\n", "requests")
+        self.flags("src/a.py", "import urllib\nurllib.request.urlopen('x')\n", "urllib.request")
+        self.flags("src/a.py", "import asyncio\nasyncio.open_connection('h', 1)\n", "asyncio.open_connection")
+
+    def test_python_decoys_pass(self):
+        # urllib.parse is string handling; a word in a string or comment is not an import; a local
+        # attribute named like a module is not one; relative imports are the package's own.
+        cases = self.clean("src/a.py", "import urllib.parse\nfrom urllib import parse\n# import socket\n"
+                           "x = 'import requests'\nself_requests = obj.requests\nfrom . import socket_util\n"
+                           "import json, http.cookies\n")
+        self.assertEqual(cases, 1)
+
+    def test_python_syntax_error_fails_closed(self):
+        self.flags("src/a.py", "def (:\n", "src/a.py", "can't parse")
+
+    # --- JavaScript ----------------------------------------------------------------------------
+
+    def test_js_network_apis_fail(self):
+        for source, what in [("fetch('https://example.com/x')", "fetch"),
+                             ("const r = new XMLHttpRequest();", "XMLHttpRequest"),
+                             ("const w = new WebSocket(url);", "WebSocket"),
+                             ("const e = new EventSource('/s');", "EventSource"),
+                             ("navigator.sendBeacon('/b', d);", "sendBeacon"),
+                             ("fetch(url)", "fetch"),
+                             ("window.fetch ('/api/x')", "fetch"),
+                             ("import x from 'https://cdn.example.com/x.js';", "absolute-url cdn.example.com"),
+                             ("const m = await import('//cdn.example.com/m.js');", "absolute-url cdn.example.com")]:
+            with self.subTest(source=source):
+                self.flags("src/app.js", source + "\n", "src/app.js", what)
+
+    def test_js_relative_fetch_needs_the_adapter_flag(self):
+        self.flags("src/app.js", "fetch('/api/week').then(r => r.json());\n", "fetch")
+        self.config["same_origin_fetch"] = True
+        self.assertEqual(self.clean("src/app.js", "fetch('/api/week').then(r => r.json());\n"
+                                    "fetch(\"api/day\", {method: 'POST'});\nfetch(`./x`)\n"), 1)
+
+    def test_js_same_origin_flag_does_not_cover_absolute_or_protocol_relative(self):
+        self.config["same_origin_fetch"] = True
+        for arg in ("'https://evil.example/x'", "'//evil.example/x'", "'\\\\evil.example/x'", "url", "`/api/${x}`",
+                    "'http:evil.example'"):
+            with self.subTest(arg=arg):
+                self.flags("src/app.js", f"fetch({arg});\n", "fetch")
+
+    def test_js_relative_literal_cannot_cover_a_colliding_absolute_one(self):
+        # The check maps emptied literals back by a 32-bit digest; any absolute literal sharing that
+        # digest anywhere in the file makes the call count as not relative.
+        self.config["same_origin_fetch"] = True
+        digest = 0x1234
+        original = kit.zlib.crc32
+        try:
+            kit.zlib.crc32 = lambda data, *a: digest
+            self.flags("src/app.js", "const a = 'https://evil.example';\nfetch('/api');\n", "fetch")
+        finally:
+            kit.zlib.crc32 = original
+
+    def test_js_decoys_pass(self):
+        # Words in comments and strings, a method merely named like an API, a relative src.
+        text = ("// fetch('https://example.com') is how we'd do it online\n"
+                "/* new WebSocket(x) */\nconst label = 'XMLHttpRequest is not used';\n"
+                "store.prefetch(items);\nconst img = '<img src=\"img/a.png\">';\nconst refetchCount = 1;\n")
+        self.assertEqual(self.clean("src/app.js", text), 1)
+
+    # --- HTML, CSS and absolute URLs -----------------------------------------------------------
+
+    def test_absolute_resource_urls_fail(self):
+        for rel, source in [("src/i.html", '<script src="https://cdn.example.com/x.js"></script>'),
+                            ("src/i.html", "<link rel=stylesheet href='//cdn.example.com/s.css'>"),
+                            ("src/i.html", '<a href="https://cdn.example.com/site">site</a>'),
+                            ("src/i.html", '<img SRC = "http://cdn.example.com/a.png">'),
+                            ("src/s.css", "body { background: url(https://cdn.example.com/a.png) }"),
+                            ("src/s.css", "@import 'https://cdn.example.com/s.css';"),
+                            ("src/app.js", "img.src = 'https://cdn.example.com/a.png';")]:
+            with self.subTest(source=source):
+                self.flags(rel, source + "\n", rel, "absolute-url cdn.example.com")
+
+    def test_local_resources_pass(self):
+        self.assertEqual(self.clean("src/i.html", '<script src="app.js"></script><link href="/s.css">'
+                                    '<img src="data:image/png;base64,AAAA"><a href="#top">top</a>\n'
+                                    "<p>See https://example.com in the docs.</p>\n"), 1)
+
+    def test_html_markup_before_a_script_cannot_hide_it(self):
+        # Dissent review: read whole, "</div>" looked like a regex and "https://" like a comment.
+        for source, what in [('<div></div><script>fetch("https://example.com")</script>', "fetch"),
+                             ("<b>x</b><script>new XMLHttpRequest()</script>", "XMLHttpRequest"),
+                             ("<p>Don't worry</p><script>new WebSocket(u)</script>", "WebSocket"),
+                             ('<button onclick="navigator.sendBeacon(u)">x</button>', "sendBeacon")]:
+            with self.subTest(source=source):
+                self.flags("src/i.html", source + "\n", what)
+
+    def test_css_inside_markup_script_and_python_fails(self):
+        for rel, source in [("src/i.html", "<style>body{background:url(https://cdn.example.com/a.png)}</style>"),
+                            ("src/i.html", "<style>@import url('https://cdn.example.com/s.css')</style>"),
+                            ("src/i.html", "<div style=\"background:url('//cdn.example.com/a.png')\"></div>"),
+                            ("src/app.js", "el.style.backgroundImage = 'url(https://cdn.example.com/a.png)';"),
+                            ("src/report.py", "HTML = '<script src=\"https://cdn.example.com/x.js\"></script>'")]:
+            with self.subTest(source=source):
+                self.flags(rel, source + "\n", "absolute-url cdn.example.com")
+
+    def test_relative_prefix_concatenation(self):
+        self.config["same_origin_fetch"] = True
+        self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
+        for arg in ("'/' + host", "'api' + rest", "base + '/api'"):
+            with self.subTest(arg=arg):
+                self.flags("src/app.js", f"fetch({arg});\n", "fetch")
+
+    # --- Go ------------------------------------------------------------------------------------
+
+    def test_go_http_clients_fail(self):
+        self.flags("src/main.go", 'package main\nimport "net/http"\nfunc f() { http.Get("x") }\n', "http.Get")
+        self.flags("src/main.go", 'package main\nimport (\n\th "net/http"\n)\nvar c = &h.Client{}\n', "http.Client")
+        self.flags("src/main.go", 'package main\nimport "net"\nfunc f() { net.Dial("tcp", "x") }\n', "net.Dial")
+        self.flags("src/main.go", 'package main\nimport . "net/http"\n', "net/http dot-import")
+
+    def test_go_local_server_passes(self):
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport "net/http"\n'
+                                    '// http.Get would be a client\nfunc main() { http.ListenAndServe("127.0.0.1:8080", nil) }\n'), 1)
+
+    # --- Allowlist ------------------------------------------------------------------------------
+
+    def test_allowlist_line_clears_only_its_path_and_match(self):
+        self.write("src/serve.py", "import http.server\nimport socketserver\n")
+        self.config["allow"] = [{"path": "src/serve.py", "match": "http.server", "reason": "local preview server"},
+                                {"path": "src/serve.py", "match": "socketserver", "reason": "local preview server"}]
+        self.assertEqual(self.run_module(), 1)
+        self.write("src/other.py", "import http.server\n")
+        with self.assertRaises(kit.KitError) as caught:
+            self.run_module()
+        self.assertIn("src/other.py", str(caught.exception))
+        self.assertNotIn("src/serve.py", str(caught.exception))
+
+    def test_allowlist_folder_entry(self):
+        self.write("src/site/a.html", '<a href="https://chatgpt.com/x">plan</a>\n')
+        self.config["allow"] = [{"path": "src/site/", "match": "absolute-url chatgpt.com", "reason": "hosted plan link"}]
+        self.assertEqual(self.run_module(), 1)
+
+    def test_allowlist_needs_a_reason_and_known_keys(self):
+        self.write("src/a.py", "import socket\n")
+        for entry in ({"path": "src/a.py", "match": "socket"}, {"path": "src/a.py", "match": "socket", "reason": " "},
+                      {"path": "src/a.py", "match": "socket", "reason": "r", "extra": 1}, "src/a.py socket"):
+            with self.subTest(entry=entry):
+                self.config["allow"] = [entry]
+                with self.assertRaises(kit.KitError) as caught:
+                    self.run_module()
+                self.assertIn("allow", str(caught.exception))
+
+    def test_unused_allowlist_line_warns(self):
+        self.write("src/a.py", "x = 1\n")
+        self.config["allow"] = [{"path": "src/a.py", "match": "socket", "reason": "was needed"}]
+        outcome = self.run_module()
+        self.assertEqual(outcome["cases"], 1)
+        self.assertIn("unused", outcome["warnings"][0])
+
+    # --- Configuration and scope ---------------------------------------------------------------
+
+    def test_paths_are_required_exist_and_stay_inside(self):
+        for paths in ([], None, "src", ["missing"], ["../outside"], ["/etc"], [""]):
+            with self.subTest(paths=paths):
+                self.config = {"paths": paths}
+                with self.assertRaises(kit.KitError):
+                    self.run_module()
+
+    def test_unknown_adapter_key_fails(self):
+        self.write("src/a.py", "x = 1\n")
+        self.config["same_origin"] = True   # a typo must not silently do nothing
+        with self.assertRaises(kit.KitError):
+            self.run_module()
+
+    def test_nothing_to_check_fails(self):
+        self.write("src/readme.txt", "hello\n")
+        with self.assertRaises(kit.KitError) as caught:
+            self.run_module()
+        self.assertIn("no files", str(caught.exception))
+
+    def test_files_outside_offline_paths_are_not_scanned(self):
+        self.write("src/a.py", "x = 1\n")
+        self.write("tools/sync.py", "import requests\n")
+        self.assertEqual(self.run_module(), 1)
+
+    def test_single_file_path(self):
+        self.write("src/a.py", "import socket\n")
+        self.write("src/b.py", "x = 1\n")
+        self.config = {"paths": ["src/b.py"]}
+        self.assertEqual(self.run_module(), 1)
+
+    def test_symlink_under_offline_path_fails(self):
+        self.write("elsewhere/net.py", "import socket\n")
+        os.symlink(self.repo / "elsewhere", self.repo / "src/linked")
+        self.write("src/a.py", "x = 1\n")
+        self.flags("src/a.py", "x = 1\n", "src/linked", "symlink")
+
+    # --- Wiring --------------------------------------------------------------------------------
+
+    def test_production_suites_carry_it_as_optional(self):
+        for name in ("kairos-v1", "kairos-records-v1"):
+            with self.subTest(suite=name):
+                policy = kit.read_json(ROOT / f"suites/{name}.json")["modules"]["offline-promise"]
+                self.assertIs(policy.get("optional"), True)
+
+    def test_undeclared_is_not_declared_and_gate_unchanged(self):
+        suite = {"schema": 1, "profile": "p", "modules": {"offline-promise": {"optional": True}}}
+        adapter = {"schema": 1, "profile": "p", "modules": {}}
+        self.write("src/a.py", "import socket\n")
+        report = kit.evaluate(self.repo, adapter, suite)
+        self.assertEqual(report["modules"][0]["status"], "not-declared")
+
+    def test_declared_through_evaluate_fails_the_gate(self):
+        suite = {"schema": 1, "profile": "p", "modules": {"offline-promise": {"optional": True}}}
+        adapter = {"schema": 1, "profile": "p", "modules": {"offline-promise": {"paths": ["src"]}}}
+        self.write("src/a.py", "import socket\n")
+        report = kit.evaluate(self.repo, adapter, suite)
+        self.assertEqual(report["gate"], "failed")
+        self.assertIn("socket", report["modules"][0]["reason"])
+        self.write("src/a.py", "x = 1\n")
+        self.assertEqual(kit.evaluate(self.repo, adapter, suite)["gate"], "passed")
+
+
+if __name__ == "__main__":
+    unittest.main()

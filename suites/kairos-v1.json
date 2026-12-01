@@ -60,6 +60,10 @@
       "enforce_from": "2026-11-26T00:00:00Z",
       "why": "About a fifth of model-suggested packages don't exist (Spracklen et al.; survey issue #5). A PR that adds a package to package.json, pyproject.toml or requirements*.txt must name a decision (DEC-...) in its body, and each new package must exist on PyPI or npm (Zach, 2026-11-24, HO-LYD-20261124-SGZN). Version bumps and lockfile-only changes don't count; Dependabot PRs are exempt. PRs opened before enforce_from only warn, including for a package that doesn't exist."
     },
+    "offline-promise": {
+      "optional": true,
+      "why": "Opt-in. A product that promises to stay offline declares its offline paths in the adapter ({\"paths\": [...], \"allow\": [{\"path\", \"match\", \"reason\"}], \"same_origin_fetch\": bool}); code there that imports or calls a network API, or loads an absolute URL, fails CI unless one allow line with a reason covers it. Static only: it catches ordinary and careless network use, not a call spelled indirectly, and the paths and allow lines live in the repository's own adapter, so it is a detective control that owner review of adapter changes backs, not a defence against a hostile change (Zach, 2026-12-01: \"Where else might an attacker or AI gone rogue seek to penetrate either Kairos, or tools made by Kairos? Let's fill those gaps as we are able.\"; HO-LYD-20261201-HRJ7, trust-boundaries row 31)."
+    },
     "repository-tests": {
       "allow_skips": false,
       "timeout_seconds": 600,

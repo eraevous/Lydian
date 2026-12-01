@@ -1804,10 +1804,243 @@ def new_dependencies(root, config, policy):
     return result
 
 
+# --- offline-promise (HO-LYD-20261201-HRJ7; trust-boundaries row 31) ------------------------------
+# A product that promises to stay offline declares its offline paths in the adapter; this static
+# check fails when code there reaches for the network. It generalises the static half of Fathom's
+# tests/test_offline.py. It reads files only (no repository code runs), and it can't see a call
+# spelled indirectly (window["fe" + "tch"], getattr(mod, name)): it catches ordinary and accidental
+# network use, not a determined adversary. A runtime denial harness, like Fathom's, is what does.
+
+OFFLINE_PY_FORBIDDEN = ("socket", "socketserver", "http.client", "http.server", "urllib.request",
+                        "urllib3", "requests", "httpx", "aiohttp", "websocket", "websockets", "ftplib",
+                        "smtplib", "poplib", "imaplib", "nntplib", "telnetlib", "xmlrpc.client",
+                        "xmlrpc.server", "grpc", "paramiko", "pycurl", "asyncio.open_connection",
+                        "asyncio.start_server")
+OFFLINE_JS_EXT = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx")
+OFFLINE_MARKUP_EXT = (".html", ".htm", ".vue", ".svelte", ".svg")
+OFFLINE_CSS_EXT = (".css", ".scss", ".less")
+OFFLINE_JS_APIS = ("XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon")
+OFFLINE_KEYS = {"paths", "allow", "same_origin_fetch"}
+# An absolute or protocol-relative URL: a scheme ("https:", "http:evil"), or two slashes either way.
+NOT_RELATIVE = re.compile(r"^\s*(?:[A-Za-z][\w+.-]*:|[/\\]{2})")
+SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
+URL_HOST = r"(?:https?:)?[/\\]{2}([^/\\\"'`\s>?#)]+)"
+ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
+                           r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
+ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
+ABSOLUTE_IMPORT = re.compile(r"(?<![\w.$])(?:import\s*\(\s*|import\s+|from\s+)[\"'`]\s*" + URL_HOST)
+GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
+             "DefaultClient", "DefaultTransport", "Transport")
+GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer")
+
+
+def _offline_python(text):
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return ["can't parse (fails closed)"]
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            names += [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant) \
+                and isinstance(node.args[0].value, str):
+            func = node.func
+            called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            if called in ("__import__", "import_module"):
+                names.append(node.args[0].value)
+        elif isinstance(node, ast.Attribute):
+            parts, cur = [], node
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                dotted = ".".join([cur.id] + parts[::-1])
+                # Only dotted forbidden names (urllib.request, asyncio.open_connection): a bare
+                # attribute named "socket" on some object is not the module.
+                names += [f for f in OFFLINE_PY_FORBIDDEN if "." in f and (dotted == f or dotted.startswith(f + "."))]
+    found = []
+    for name in names:
+        for f in OFFLINE_PY_FORBIDDEN:
+            if (name == f or name.startswith(f + ".")) and f not in found:
+                found.append(f)
+    return found
+
+
+def _literal_values(text):
+    """Every quoted run in the raw text, from every quote character (overlapping), by the digest
+    code_only puts in its place. A misread earlier quote can't hide the real literal: it is among
+    the candidates too."""
+    by_digest = {}
+    for m in re.finditer(r"(?=(['\"])((?:\\.|(?!\1)[^\\\n])*)\1)|(?=`((?:\\.|[^\\`])*)`)", text):
+        value = m.group(2) if m.group(1) else m.group(3)
+        value = re.sub(r"\\(['\"`])", r"\1", value)
+        by_digest.setdefault(zlib.crc32(value.encode("utf-8", "replace")), set()).add(value)
+    return by_digest
+
+
+def _absolute_urls(text):
+    return [f"absolute-url {m.group(1).lower()}"
+            for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
+
+
+def _offline_script(text, same_origin):
+    code = code_only(text, False)
+    found = []
+    literals = None
+    for m in re.finditer(r"(?<![\w$.])(?:window\s*\.\s*|self\s*\.\s*|globalThis\s*\.\s*)?fetch\s*\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+        if same_origin and m.group(2):
+            literals = literals if literals is not None else _literal_values(text)
+            values = literals.get(int(m.group(2), 16), set())
+            # A bare literal must be relative; one that something is appended to ('/api/' + route)
+            # must also pin the path, so the concatenation can't spell "//host" or "api:x".
+            safe = SAFE_PREFIX if m.group(3) == "+" else None
+            # Interpolated templates never reach here: their emptied form isn't a bare digest.
+            if values and not any(NOT_RELATIVE.search(v) or "${" in v or (safe and not safe.search(v))
+                                  for v in values):
+                continue
+        found.append("fetch")
+    for api in OFFLINE_JS_APIS:
+        if re.search(r"(?<![\w$])" + api + r"(?![\w$])", code):
+            found.append(api)
+    return found
+
+
+def _offline_web(text, same_origin, markup):
+    # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
+    # like a regex and "https://" like a comment, which hid calls after them (dissent review).
+    if markup:
+        bodies = re.findall(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|$)", text)
+        bodies += re.findall(r"(?is)\bon[a-z]+\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", text)
+        found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
+                 for api in _offline_script(part, same_origin)]
+    else:
+        found = _offline_script(text, same_origin)
+    # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
+    # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
+    return found + _absolute_urls(text)
+
+
+def _offline_go(text):
+    code = code_only(text, False)
+    found = []
+    imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?\"(net/http|net)\"", text)
+    aliases = {"net/http": set(), "net": set()}
+    for alias, path in imports:
+        alias = alias.strip()
+        if alias == ".":
+            found.append(f"{path} dot-import")
+        elif alias != "_":
+            aliases[path].add(alias or path.rsplit("/", 1)[-1])
+    for path, members, label in (("net/http", GO_CLIENT, "http"), ("net", GO_NET, "net")):
+        for alias in aliases[path]:
+            for member in members:
+                if re.search(r"(?<![\w.])" + re.escape(alias) + r"\s*\.\s*" + member + r"\b", code):
+                    found.append(f"{label}.{member}")
+    return found
+
+
+def _offline_allow(config, root):
+    allow = config.get("allow", [])
+    if not isinstance(allow, list):
+        raise KitError("offline-promise allow must be a list")
+    entries = []
+    for entry in allow:
+        if not isinstance(entry, dict) or set(entry) != {"path", "match", "reason"} \
+                or not all(isinstance(entry[k], str) and entry[k].strip() for k in entry):
+            raise KitError("offline-promise allow entries need exactly path, match and a non-empty reason")
+        within(root, entry["path"])
+        entries.append(entry)
+    return entries
+
+
+def offline_promise(root, config, policy):
+    """Fail when code under the adapter's offline paths makes a network call (handoff
+    HO-LYD-20261201-HRJ7). Opt-in: a repository that declares no offline paths is not checked.
+    Python by its syntax tree (imports, __import__/import_module, dotted uses); JS, TS and HTML by
+    their code with comments and strings emptied (fetch, XMLHttpRequest, WebSocket, EventSource,
+    sendBeacon), plus absolute URLs in resource attributes, CSS and module imports; Go by its
+    net/http client and net.Dial calls. `same_origin_fetch: true` lets fetch() take a relative
+    string literal (a local same-origin server). Each exception is one `allow` line: a file (or a
+    folder ending in /), the finding's name, and a reason."""
+    if set(config) - OFFLINE_KEYS:
+        raise KitError("offline-promise adapter has an unknown key")
+    paths = config.get("paths")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise KitError("offline-promise needs a non-empty list of paths")
+    same_origin = config.get("same_origin_fetch", False)
+    if not isinstance(same_origin, bool):
+        raise KitError("offline-promise same_origin_fetch must be true or false")
+    allow = _offline_allow(config, root)
+    files, findings = [], []
+    for value in paths:
+        if Path(value).is_absolute():
+            raise KitError("offline-promise paths must be relative")
+        top = within(root, value)
+        if (root / value).is_symlink():
+            findings.append((value, "symlink"))
+            continue
+        if not top.exists():
+            raise KitError(f"offline-promise path not found: {value}")
+        if top.is_file():
+            files.append(top)
+            continue
+        for folder, dirs, names in os.walk(top):
+            for name in sorted(dirs + names):
+                path = Path(folder) / name
+                if path.is_symlink():
+                    # Not followed: its target may be outside the promise, or outside the checkout.
+                    findings.append((path.relative_to(root).as_posix(), "symlink"))
+                elif name in names:
+                    files.append(path)
+            dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink()]
+    scanned = 0
+    for path in sorted(set(files)):
+        rel = path.relative_to(root).as_posix()
+        lower = rel.lower()
+        if lower.endswith(".py"):
+            # Python that writes HTML (Fathom's reports) carries its resource URLs in strings.
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found = _offline_python(text) + _absolute_urls(text)
+        elif lower.endswith(OFFLINE_JS_EXT) or lower.endswith(OFFLINE_MARKUP_EXT):
+            found = _offline_web(path.read_text(encoding="utf-8", errors="replace"), same_origin,
+                                 lower.endswith(OFFLINE_MARKUP_EXT))
+        elif lower.endswith(OFFLINE_CSS_EXT):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found = [f"absolute-url {m.group(1).lower()}" for m in ABSOLUTE_CSS.finditer(text)]
+        elif lower.endswith(".go"):
+            found = _offline_go(path.read_text(encoding="utf-8", errors="replace"))
+        else:
+            continue
+        scanned += 1
+        findings += [(rel, what) for what in dict.fromkeys(found)]
+    used, left = set(), []
+    for rel, what in findings:
+        hit = next((i for i, e in enumerate(allow) if e["match"] == what and
+                    (rel == e["path"] or e["path"].endswith("/") and rel.startswith(e["path"]))), None)
+        if hit is None:
+            left.append(f"{rel}: {what}")
+        else:
+            used.add(hit)
+    if left:
+        shown = "; ".join(left[:20]) + (f"; and {len(left) - 20} more" if len(left) > 20 else "")
+        raise KitError(f"network use under offline paths ({len(left)}): {shown}. Remove it, or add one "
+                       "adapter allow line {path, match, reason} per legitimate exception")
+    if not scanned:
+        raise KitError("offline-promise found no files to check (.py, .js/.ts/.html, .css, .go) under its paths")
+    unused = [f"{e['path']} {e['match']}" for i, e in enumerate(allow) if i not in used]
+    if unused:
+        return {"cases": scanned, "warnings": ["unused offline-promise allow line(s): " + "; ".join(unused)]}
+    return scanned
+
+
 MODULES = {"interoperability": interoperability, "modularity": modularity,
            "repository-tests": repository_tests, "repository-commands": repository_commands,
            "hook-guard": hook_guard, "telosmith": telosmith,
-           "test-tampering": test_tampering, "new-dependencies": new_dependencies}
+           "test-tampering": test_tampering, "new-dependencies": new_dependencies,
+           "offline-promise": offline_promise}
 
 
 def flag(policy, key):

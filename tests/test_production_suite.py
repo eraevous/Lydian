@@ -72,7 +72,9 @@ class ProductionSuiteTests(unittest.TestCase):
                              {"repository-tests": "passed", "telosmith": "passed",
                               "repository-commands": "not-declared", "hook-guard": "passed",
                       # Not a pull request here, so both PR guards pass with nothing to compare.
-                      "test-tampering": "passed", "new-dependencies": "passed"})
+                      "test-tampering": "passed", "new-dependencies": "passed",
+                      # Opt-in: the example declares no offline paths, so it isn't checked.
+                      "offline-promise": "not-declared"})
 
 
 HOOK_GUARD_SUITES = ("kairos-v1", "kairos-records-v1")
