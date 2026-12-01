@@ -309,6 +309,11 @@ class OfflinePromise(unittest.TestCase):
                 for stale in ("src/app.js", "src/s.css"):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "absolute-url cdn.example.com")
+        # Codex on #33 (1eaef4c): a ")" inside a candidate or a type() descriptor ends nothing.
+        for source in ['a{background-image:image-set("local(1).png" 1x, "https://cdn.example.com/x.png" 2x)}',
+                       'a{background-image:image-set("a.avif" type("image/avif"), "https://cdn.example.com/x.png" 1x)}']:
+            with self.subTest(source=source):
+                self.flags("src/s.css", source + "\n", "absolute-url cdn.example.com")
         (self.repo / "src/s.css").unlink()
         self.assertEqual(self.clean("src/app.js", 'import x from"./local.js";\n'), 1)
 

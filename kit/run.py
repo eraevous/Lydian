@@ -1842,7 +1842,30 @@ ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"'
 # from/**/"https://x"; Codex security review on #33, 23ed2ee).
 ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/)*\(?(?:\s|/\*.*?\*/)*[\"'`]\s*" + URL_HOST)
 # image-set() candidates may be bare strings, each a URL (Codex security review on #33).
-IMAGE_SET = re.compile(r"(?i)image-set\(([^)]*)\)")
+IMAGE_SET = re.compile(r"(?i)image-set\(")
+
+
+def _balanced_body(text, start):
+    """The text from start up to the ")" that closes the "(" just before it, skipping quoted
+    strings and nested parentheses (image-set("a(1).png" 1x, type("x") ...); Codex on #33)."""
+    depth, i, quote = 1, start, None
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return text[start:i]
+        i += 1
+    return text[start:]
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
              "DefaultClient", "DefaultTransport", "Transport")
 GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer")
@@ -1960,7 +1983,7 @@ def _absolute_urls_raw(text):
              for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
     for m in IMAGE_SET.finditer(text):
         found += [f"absolute-url {h.group(1).lower()}"
-                  for h in re.finditer(r"[\"']\s*" + URL_HOST, m.group(1))]
+                  for h in re.finditer(r"[\"']\s*" + URL_HOST, _balanced_body(text, m.end()))]
     return found
 
 
