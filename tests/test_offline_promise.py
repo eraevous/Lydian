@@ -220,7 +220,9 @@ class OfflinePromise(unittest.TestCase):
                                   ("src/s.css", "body{background:url(////cdn.example.com/x)}", "absolute-url cdn.example.com"),
                                   ("src/app.js", "import x from 'https:///cdn.example.com/x.js';", "absolute-url cdn.example.com"),
                                   ("src/main.go", "package main\nimport h `net/http`\nfunc f() { h.Get(\"x\") }\n", "http.Get"),
-                                  ("src/main.go", "package main\nimport . `net/http`\n", "net/http dot-import")]:
+                                  ("src/main.go", "package main\nimport . `net/http`\n", "net/http dot-import"),
+                                  ("src/main.go", 'package main\nimport h "net\\x2fhttp"\nfunc f() { h.Get("x") }\n', "escaped import path"),
+                                  ("src/main.go", 'package main\nimport (\n\tn "\\x6eet"\n)\n', "escaped import path")]:
             with self.subTest(source=source):
                 for stale in ("src/app.js", "src/i.html", "src/main.go", "src/s.css"):
                     (self.repo / stale).unlink(missing_ok=True)

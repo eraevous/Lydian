@@ -1988,6 +1988,10 @@ def _offline_go(text):
                   text, flags=re.S)
     # Either Go string form: "net/http" or `net/http` (Codex security review on #33).
     imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?[\"`](net/http|net)[\"`]", bare)
+    # An escape in an import path ("net\x2fhttp") is legal Go but has no ordinary use: fail closed
+    # rather than decode Go strings here (Codex security review on #33, 367ac4d).
+    if re.search(r'(?m)^\s*(?:import\s+)?(?:[\w.]+\s+)?"[^"\n]*\\', bare):
+        found.append("escaped import path")
     aliases = {"net/http": set(), "net": set()}
     for alias, path in imports:
         alias = alias.strip()
