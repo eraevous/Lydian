@@ -187,7 +187,14 @@ class OfflinePromise(unittest.TestCase):
                                   ("src/s.css", "body{background:url(https\\3a //cdn.example.com/x)}", "absolute-url cdn.example.com"),
                                   ("src/s.css", "body{background:url(\\2f\\2f cdn.example.com/x)}", "absolute-url cdn.example.com"),
                                   ("src/app.js", "(fetch)('https://evil.example/x');", "fetch"),
-                                  ("src/app.js", "(globalThis.fetch)('/api');", "fetch")]:
+                                  ("src/app.js", "(globalThis.fetch)('/api');", "fetch"),
+                                  # Codex on #33 (b25e067): composed decoders, encoded controls, and
+                                  # a "/*" in a line comment.
+                                  ("src/i.html", '<div style="background:url(https\\3a &#47;&#47;cdn.example.com/x)"></div>',
+                                   "absolute-url cdn.example.com"),
+                                  ("src/i.html", '<img src="h&#9;ttps://cdn.example.com/x">', "absolute-url cdn.example.com"),
+                                  ("src/main.go", 'package main\n// This /* is a line comment.\nimport "net/http"\n'
+                                   '// End */.\nfunc f() { http.Get("x") }\n', "http.Get")]:
             with self.subTest(source=source):
                 for stale in ("src/app.js", "src/i.html", "src/main.go", "src/s.css"):
                     (self.repo / stale).unlink(missing_ok=True)

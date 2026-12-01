@@ -1892,8 +1892,12 @@ def _css_unescape(text):
 def _absolute_urls(text):
     # The raw spelling, and the text as an HTML parser and a CSS tokenizer would decode it
     # (https&#58;// and https\3a //; Codex security review on #33).
+    # Decoders compose (an inline style is HTML-decoded, then CSS-decoded), and a URL parser drops
+    # tabs and line breaks (h&#9;ttps://; Codex on #33, b25e067).
+    decoded = html.unescape(text)
+    views = (text, decoded, _css_unescape(text), _css_unescape(decoded))
     found = []
-    for view in dict.fromkeys((text, html.unescape(text), _css_unescape(text))):
+    for view in dict.fromkeys(views + tuple(re.sub(r"[\t\n\r]", "", v) for v in views)):
         found += _absolute_urls_raw(view)
     return found
 
@@ -1965,8 +1969,10 @@ def _offline_go(text):
     found = []
     # Comments may sit inside an import spec (import h /* x */ "net/http"; Codex security review on
     # #33): drop them first, keeping line breaks.
-    bare = re.sub(r"/\*.*?\*/", lambda m: " " + "\n" * m.group(0).count("\n"), text, flags=re.S)
-    bare = re.sub(r"//[^\n]*", "", bare)
+    # Lexically, so "/*" inside a line comment can't swallow the imports after it (Codex on #33).
+    bare = re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`|//[^\n]*|/\*.*?\*/',
+                  lambda m: m.group(0) if m.group(0)[0] in '"`' else " " + "\n" * m.group(0).count("\n"),
+                  text, flags=re.S)
     imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?\"(net/http|net)\"", bare)
     aliases = {"net/http": set(), "net": set()}
     for alias, path in imports:
