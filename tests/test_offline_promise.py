@@ -214,6 +214,18 @@ class OfflinePromise(unittest.TestCase):
         # Codex on #33 (40a7697): "&Tab" needs ";", and "&#100;" is "d", not a line break.
         self.assertEqual(self.clean("src/i.html", '<img src="&Tab//cdn.example.com/x"><img src="a&#100;//cdn.example.com/x">\n'), 1)
 
+    def test_extra_separators_and_raw_go_imports(self):
+        # Codex security review on #33 (6c74ae6).
+        for rel, source, what in [("src/i.html", '<img src="///cdn.example.com/x">', "absolute-url cdn.example.com"),
+                                  ("src/s.css", "body{background:url(////cdn.example.com/x)}", "absolute-url cdn.example.com"),
+                                  ("src/app.js", "import x from 'https:///cdn.example.com/x.js';", "absolute-url cdn.example.com"),
+                                  ("src/main.go", "package main\nimport h `net/http`\nfunc f() { h.Get(\"x\") }\n", "http.Get"),
+                                  ("src/main.go", "package main\nimport . `net/http`\n", "net/http dot-import")]:
+            with self.subTest(source=source):
+                for stale in ("src/app.js", "src/i.html", "src/main.go", "src/s.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

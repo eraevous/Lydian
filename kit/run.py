@@ -1826,7 +1826,8 @@ OFFLINE_KEYS = {"paths", "allow", "same_origin_fetch"}
 NOT_RELATIVE = re.compile(r"^\s*(?:[A-Za-z][\w+.-]*:|[/\\]{2})")
 URL_CONTROLS = re.compile(r"[\x00-\x20\x7f]")
 SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
-URL_HOST = r"(?:https?:)?[/\\]{2}([^/\\\"'`\s>?#)]+)"
+# Two or more separators: a URL parser reads ///host as //host (Codex security review on #33).
+URL_HOST = r"(?:https?:)?[/\\]{2,}([^/\\\"'`\s>?#)]+)"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
 SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*\\?[\"']([^\"']*)[\"']")
@@ -1985,7 +1986,8 @@ def _offline_go(text):
     bare = re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`|//[^\n]*|/\*.*?\*/',
                   lambda m: m.group(0) if m.group(0)[0] in '"`' else " " + "\n" * m.group(0).count("\n"),
                   text, flags=re.S)
-    imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?\"(net/http|net)\"", bare)
+    # Either Go string form: "net/http" or `net/http` (Codex security review on #33).
+    imports = re.findall(r"(?m)^\s*(?:import\s+)?([\w.]+\s+)?[\"`](net/http|net)[\"`]", bare)
     aliases = {"net/http": set(), "net": set()}
     for alias, path in imports:
         alias = alias.strip()
