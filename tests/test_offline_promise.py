@@ -298,6 +298,20 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", what)
 
+    def test_tight_module_imports_and_image_set(self):
+        # Codex security review on #33 (23ed2ee).
+        for rel, source in [("src/app.js", 'import"https://cdn.example.com/x.js";'),
+                            ("src/app.js", 'export * from"https://cdn.example.com/x.js";'),
+                            ("src/app.js", 'import/* c */"https://cdn.example.com/x.js";'),
+                            ("src/s.css", 'a{background-image:image-set("https://cdn.example.com/x.png" 1x)}'),
+                            ("src/s.css", "a{background-image:-webkit-image-set('a.png' 1x, '//cdn.example.com/x.png' 2x)}")]:
+            with self.subTest(source=source):
+                for stale in ("src/app.js", "src/s.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "absolute-url cdn.example.com")
+        (self.repo / "src/s.css").unlink()
+        self.assertEqual(self.clean("src/app.js", 'import x from"./local.js";\n'), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

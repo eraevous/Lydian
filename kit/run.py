@@ -1838,7 +1838,11 @@ ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|d
 # security review on #33, bc44b3c).
 SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
-ABSOLUTE_IMPORT = re.compile(r"(?<![\w.$])(?:import\s*\(\s*|import\s+|from\s+)[\"'`]\s*" + URL_HOST)
+# No space needed before the string, and comments may sit between (import"https://x",
+# from/**/"https://x"; Codex security review on #33, 23ed2ee).
+ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/)*\(?(?:\s|/\*.*?\*/)*[\"'`]\s*" + URL_HOST)
+# image-set() candidates may be bare strings, each a URL (Codex security review on #33).
+IMAGE_SET = re.compile(r"(?i)image-set\(([^)]*)\)")
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
              "DefaultClient", "DefaultTransport", "Transport")
 GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer")
@@ -1954,6 +1958,9 @@ def _absolute_urls(text):
 def _absolute_urls_raw(text):
     found = [f"absolute-url {m.group(1).lower()}"
              for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
+    for m in IMAGE_SET.finditer(text):
+        found += [f"absolute-url {h.group(1).lower()}"
+                  for h in re.finditer(r"[\"']\s*" + URL_HOST, m.group(1))]
     return found
 
 
