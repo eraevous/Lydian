@@ -1967,7 +1967,9 @@ def _srcset_urls(text):
         raw = next(g for g in m.groups() if g is not None)
         value = re.sub(r"[\t\n\r]", "", _html_unescape(raw))
         for candidate in value.split(","):
-            host = re.match(r"\s*" + URL_HOST, candidate)
+            # A URL parser drops leading C0 controls and spaces from each candidate (Codex security
+            # review on #33, 1430e3c).
+            host = re.match(r"[\x00-\x20]*" + URL_HOST, candidate)
             if host:
                 found.append(f"absolute-url {host.group(1).lower()}")
     return found
@@ -2043,11 +2045,13 @@ def _offline_go(text):
                     lambda m: m.group(0)[0] + re.sub(r"[^\n]", "\0", m.group(0)[1:-1]) + m.group(0)[-1], bare)
     specs = []
     # Every declaration, including one after a ";" on the same line (Codex security review on #33).
-    for piece in re.finditer(r"[^;\n]+", masked):
-        if re.match(r"[ \t]*import[ \t]+[^(\s]", piece.group(0)):
-            specs += re.findall(r"^[ \t]*import[ \t]+" + spec, bare[piece.start():piece.end()])
+    # Go allows a line break after "import" (import\n"net/http"; Codex security review on #33).
+    for decl in re.finditer(r"(?:^|(?<=[;\s]))import\s+(?=[\w.\"`])", masked):
+        one = re.compile(spec).match(bare, decl.end())
+        if one:
+            specs.append(one.groups(""))
     # A block can follow a ";" on the same line too (package main; import (...); Codex on #33).
-    for block in re.finditer(r"(?s)(?:^|[;\s])import[ \t]*\((.*?)\)", masked):
+    for block in re.finditer(r"(?s)(?:^|[;\s])import\s*\((.*?)\)", masked):
         # Every spec, including ones after a ";" on the same line (Codex security review on #33).
         for piece in re.finditer(r"[^;\n]+", masked[block.start(1):block.end(1)]):
             start = block.start(1) + piece.start()

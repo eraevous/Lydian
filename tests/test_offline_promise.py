@@ -288,6 +288,16 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/main.go", 'package main\nconst example = `import (. "net/http")`\n'
                                     'const other = "x; import h \\"net\\""\n'), 2)
 
+    def test_go_newline_after_import_and_srcset_controls(self):
+        # Codex security review on #33 (1430e3c).
+        for rel, source, what in [("src/main.go", 'package main\nimport\n(h "net/http")\nfunc f() { h.Get("x") }\n', "http.Get"),
+                                  ("src/main.go", 'package main\nimport\nh "net/http"\nfunc f() { h.Get("x") }\n', "http.Get"),
+                                  ("src/i.html", '<img srcset="local.png 1x, &#1;https://cdn.example.com/x 2x">', "absolute-url cdn.example.com")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/main.go"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
