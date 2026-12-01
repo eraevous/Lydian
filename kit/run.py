@@ -1830,7 +1830,9 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 URL_HOST = r"(?:https?:)?[/\\]{2,}([^/\\\"'`\s>?#)]+)"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
-SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*\\?[\"']([^\"']*)[\"']")
+# Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
+# Codex security review on #33, c2b0d8f).
+SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?[\"']([^\"']*)[\"']|([^\s\"'>]+))")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 ABSOLUTE_IMPORT = re.compile(r"(?<![\w.$])(?:import\s*\(\s*|import\s+|from\s+)[\"'`]\s*" + URL_HOST)
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
@@ -1933,7 +1935,7 @@ def _absolute_urls_raw(text):
              for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
     # srcset lists several candidates; any of them can load (Codex on #33).
     for m in SRCSET.finditer(text):
-        for candidate in m.group(1).split(","):
+        for candidate in (m.group(1) if m.group(1) is not None else m.group(2)).split(","):
             host = re.match(r"\s*" + URL_HOST, candidate)
             if host:
                 found.append(f"absolute-url {host.group(1).lower()}")

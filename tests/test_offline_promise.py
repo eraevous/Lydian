@@ -244,6 +244,11 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/c.vue", "<template><button v-on:click.prevent='fetch(u)'>x</button></template>\n", "fetch")
         self.assertEqual(self.clean("src/c.vue", "<template><button @click=\"load()\">x</button></template>\n"), 2)
 
+    def test_unquoted_srcset(self):
+        # Codex security review on #33 (c2b0d8f).
+        self.flags("src/i.html", "<img srcset=local.png&#32;1x,https://cdn.example.com/x&#32;2x>\n", "absolute-url cdn.example.com")
+        self.assertEqual(self.clean("src/i.html", "<img srcset=a.png&#32;1x,b.png&#32;2x>\n"), 1)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
