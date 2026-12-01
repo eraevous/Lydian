@@ -281,6 +281,13 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.html", '<img src="ht&#1;tps://cdn.example.com/x"><img src="ht\x01tps://cdn.example.com/y">\n'), 1)
         self.flags("src/main.go", 'package main; import (h "net/http"); func main() { h.Get("x") }\n', "http.Get")
 
+    def test_null_reference_and_import_text_in_strings(self):
+        # Codex on #33 (63621f2): &#0; is U+FFFD, a relative path; an import block inside a Go
+        # string is text.
+        self.assertEqual(self.clean("src/i.html", '<img src="&#0;https://cdn.example.com/x">\n'), 1)
+        self.assertEqual(self.clean("src/main.go", 'package main\nconst example = `import (. "net/http")`\n'
+                                    'const other = "x; import h \\"net\\""\n'), 2)
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

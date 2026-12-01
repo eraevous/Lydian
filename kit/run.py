@@ -1912,7 +1912,8 @@ def _html_unescape(text):
     (Python drops it, which would join "ht&#1;tps" into "https"; Codex on #33, fa8349a)."""
     def keep(m):
         value = int(m.group(1), 10) if m.group(1) else int(m.group(2), 16)
-        return chr(value) if value < 0x20 or value == 0x7f else m.group(0)
+        # Not &#0;: HTML turns it into U+FFFD, which html.unescape already does (Codex on #33).
+        return chr(value) if 0 < value < 0x20 or value == 0x7f else m.group(0)
     return html.unescape(re.sub(r"&#([0-9]+);?|&#[xX]([0-9A-Fa-f]+);?", keep, text))
 
 
@@ -2035,14 +2036,22 @@ def _offline_go(text):
     # block, so an ordinary string elsewhere (return "hello\\n") is never read as one (Codex on
     # #33, d8d1090). Either Go string form counts: "net/http" or `net/http`.
     spec = r"(?:([\w.]+)[ \t]+)?(\"[^\"\n]*\"|`[^`\n]*`)"
+    # Find declarations in a copy whose string contents are blanked (same length, line breaks kept),
+    # so `import (. "net/http")` inside a string is never one (Codex on #33, 63621f2); then read
+    # the specs from the same span of the real text.
+    masked = re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`',
+                    lambda m: m.group(0)[0] + re.sub(r"[^\n]", "\0", m.group(0)[1:-1]) + m.group(0)[-1], bare)
+    specs = []
     # Every declaration, including one after a ";" on the same line (Codex security review on #33).
-    specs = [found_spec for piece in re.split(r"[;\n]", bare)
-             for found_spec in re.findall(r"^[ \t]*import[ \t]+" + spec, piece)]
+    for piece in re.finditer(r"[^;\n]+", masked):
+        if re.match(r"[ \t]*import[ \t]+[^(\s]", piece.group(0)):
+            specs += re.findall(r"^[ \t]*import[ \t]+" + spec, bare[piece.start():piece.end()])
     # A block can follow a ";" on the same line too (package main; import (...); Codex on #33).
-    for block in re.findall(r"(?s)(?:^|[;\s])import[ \t]*\((.*?)\)", bare):
+    for block in re.finditer(r"(?s)(?:^|[;\s])import[ \t]*\((.*?)\)", masked):
         # Every spec, including ones after a ";" on the same line (Codex security review on #33).
-        for piece in re.split(r"[;\n]", block):
-            specs += re.findall(r"^[ \t]*" + spec, piece)
+        for piece in re.finditer(r"[^;\n]+", masked[block.start(1):block.end(1)]):
+            start = block.start(1) + piece.start()
+            specs += re.findall(r"^[ \t]*" + spec, bare[start:start + len(piece.group(0))])
     # An escape in an import path ("net\x2fhttp") is legal Go but has no ordinary use: fail closed
     # rather than decode Go strings here (Codex security review on #33, 367ac4d).
     if any(literal.startswith('"') and "\\" in literal for _, literal in specs):
