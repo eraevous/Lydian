@@ -249,6 +249,8 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/i.html", "<img srcset=local.png&#32;1x,https://cdn.example.com/x&#32;2x>\n", "absolute-url cdn.example.com")
         self.flags("src/i.html", "<img srcset=local.png&#32;1x&#44;https://cdn.example.com/x&#32;2x>\n", "absolute-url cdn.example.com")
         self.assertEqual(self.clean("src/i.html", "<img srcset=a.png&#32;1x,b.png&#32;2x>\n"), 1)
+        # Decoded once: &amp;sol; is the text "&sol;", a relative path (Codex on #33, aa4c16c).
+        self.assertEqual(self.clean("src/i.html", '<img srcset="&amp;sol;&amp;sol;cdn.example.com/x 1x">\n'), 1)
 
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True

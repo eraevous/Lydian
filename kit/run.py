@@ -1927,17 +1927,23 @@ def _absolute_urls(text):
         return re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: re.sub(r"[\t\n\r]", "", m.group(0)), v)
     for view in dict.fromkeys(views + tuple(squeeze(v) for v in views)):
         found += _absolute_urls_raw(view)
-    return found
+    return found + _srcset_urls(text)
 
 
 def _absolute_urls_raw(text):
     found = [f"absolute-url {m.group(1).lower()}"
              for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
-    # srcset lists several candidates; any of them can load (Codex on #33).
+    return found
+
+
+def _srcset_urls(text):
+    # srcset lists several candidates; any of them can load (Codex on #33). Each value is taken
+    # from the raw markup and HTML-decoded exactly once, so &#44; separates and &#32; doesn't end
+    # it (cbeff81), and &amp;sol; stays the text "&sol;" rather than "/" (aa4c16c). A URL parser
+    # drops tabs and line breaks, so they go too.
+    found = []
     for m in SRCSET.finditer(text):
-        # Extracted whole from the raw markup, then decoded, so &#44; separates and &#32; doesn't
-        # end the value (Codex on #33, cbeff81).
-        value = html.unescape(m.group(1) if m.group(1) is not None else m.group(2))
+        value = re.sub(r"[\t\n\r]", "", html.unescape(m.group(1) if m.group(1) is not None else m.group(2)))
         for candidate in value.split(","):
             host = re.match(r"\s*" + URL_HOST, candidate)
             if host:
