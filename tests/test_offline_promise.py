@@ -275,6 +275,12 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", what)
 
+    def test_interior_controls_and_same_line_go_blocks(self):
+        # Codex on #33 (fa8349a): a control inside a scheme is a relative path; a grouped import
+        # after ";" on one line still counts.
+        self.assertEqual(self.clean("src/i.html", '<img src="ht&#1;tps://cdn.example.com/x"><img src="ht\x01tps://cdn.example.com/y">\n'), 1)
+        self.flags("src/main.go", 'package main; import (h "net/http"); func main() { h.Get("x") }\n', "http.Get")
+
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)

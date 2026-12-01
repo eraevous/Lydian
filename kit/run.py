@@ -1907,6 +1907,15 @@ def _literal_values(text):
     return by_digest
 
 
+def _html_unescape(text):
+    """html.unescape, except that a reference to a C0 control keeps the control, as a browser does
+    (Python drops it, which would join "ht&#1;tps" into "https"; Codex on #33, fa8349a)."""
+    def keep(m):
+        value = int(m.group(1), 10) if m.group(1) else int(m.group(2), 16)
+        return chr(value) if value < 0x20 or value == 0x7f else m.group(0)
+    return html.unescape(re.sub(r"&#([0-9]+);?|&#[xX]([0-9A-Fa-f]+);?", keep, text))
+
+
 def _css_unescape(text):
     return re.sub(r"\\([0-9A-Fa-f]{1,6})[ \t\n\r\f]?|\\(.)",
                   lambda m: chr(min(int(m.group(1), 16), 0x10FFFF) or 0xFFFD) if m.group(1) else m.group(2), text)
@@ -1917,7 +1926,7 @@ def _absolute_urls(text):
     # (https&#58;// and https\3a //; Codex security review on #33).
     # Decoders compose (an inline style is HTML-decoded, then CSS-decoded), and a URL parser drops
     # tabs and line breaks (h&#9;ttps://; Codex on #33, b25e067).
-    decoded = html.unescape(text)
+    decoded = _html_unescape(text)
     # An encoded tab or line break sits inside the value (an unquoted one too), never between
     # attributes: drop it before decoding (<img src=h&#9;ttps://x>; Codex on #33, 4a2ff12).
     # Whole references only: a numeric one with all its digits, a named one with its exact case and
@@ -1925,12 +1934,12 @@ def _absolute_urls(text):
     def control(m):
         value = int(m.group(1), 10) if m.group(1) else int(m.group(2), 16) if m.group(2) else None
         return "" if value in (9, 10, 13) or m.group(3) else m.group(0)
-    quiet = html.unescape(re.sub(r"&#([0-9]+);?|&#[xX]([0-9A-Fa-f]+);?|&(Tab|NewLine);", control, text))
+    quiet = _html_unescape(re.sub(r"&#([0-9]+);?|&#[xX]([0-9A-Fa-f]+);?|&(Tab|NewLine);", control, text))
     views = (text, decoded, quiet, _css_unescape(text), _css_unescape(decoded), _css_unescape(quiet))
-    # A URL parser strips leading and trailing C0 controls and spaces, and HTML never splits on the
-    # other controls, so dropping them can't join two attributes (\x01https://; Codex security review
-    # on #33, f8ed6d4).
-    views += tuple(re.sub(r"[\x00-\x08\x0b\x0e-\x1f\x7f]", "", v) for v in views)
+    # A URL parser strips C0 controls and spaces only at a value's edges (\x01https:// is external;
+    # Codex security review on #33, f8ed6d4), not inside it (ht\x01tps:// is a relative path; Codex
+    # on #33, fa8349a): drop them only right after "=", a quote or "url(".
+    views += tuple(re.sub(r"((?:=|url\()\s*\\?[\"'`]?)[\x00-\x20\x7f]+", r"\1", v) for v in views)
     found = []
     # Only inside quoted values: unquoted ones end at whitespace, which must stay a delimiter
     # (<img src=https://x\nalt=y>; Codex on #33, fedda3a).
@@ -1955,7 +1964,7 @@ def _srcset_urls(text):
     found = []
     for m in SRCSET.finditer(text):
         raw = next(g for g in m.groups() if g is not None)
-        value = re.sub(r"[\t\n\r]", "", html.unescape(raw))
+        value = re.sub(r"[\t\n\r]", "", _html_unescape(raw))
         for candidate in value.split(","):
             host = re.match(r"\s*" + URL_HOST, candidate)
             if host:
@@ -2002,7 +2011,7 @@ def _offline_web(text, same_origin, markup):
     if markup:
         bodies = re.findall(r"(?is)<script\b[^>]*>(.*?)(?:</script\s*>|$)", text)
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
-        bodies += [tuple(html.unescape(v) for v in found) for found in
+        bodies += [tuple(_html_unescape(v) for v in found) for found in
                    re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
@@ -2029,7 +2038,8 @@ def _offline_go(text):
     # Every declaration, including one after a ";" on the same line (Codex security review on #33).
     specs = [found_spec for piece in re.split(r"[;\n]", bare)
              for found_spec in re.findall(r"^[ \t]*import[ \t]+" + spec, piece)]
-    for block in re.findall(r"(?ms)^[ \t]*import[ \t]*\((.*?)\)", bare):
+    # A block can follow a ";" on the same line too (package main; import (...); Codex on #33).
+    for block in re.findall(r"(?s)(?:^|[;\s])import[ \t]*\((.*?)\)", bare):
         # Every spec, including ones after a ";" on the same line (Codex security review on #33).
         for piece in re.split(r"[;\n]", block):
             specs += re.findall(r"^[ \t]*" + spec, piece)
