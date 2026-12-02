@@ -320,6 +320,18 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/app.js").unlink()
         self.assertEqual(self.clean("src/main.go", 'package main\nimport"fmt"\nvar importer = "x"\n'), 1)
 
+    def test_js_line_terminators_end_comments(self):
+        # Codex on #33 (b5ca078): a // comment ends at any JS line terminator (\r, U+2028,
+        # U+2029), not only \n.
+        for end in ("\u2028", "\u2029", "\r"):
+            for source, what in [(f"// offline helper{end}fetch(url);", "fetch"),
+                                 (f"import // CDN{end}'https://cdn.example.com/m.js';", "absolute-url cdn.example.com")]:
+                with self.subTest(end=repr(end), source=source[:12]):
+                    (self.repo / "src/app.js").unlink(missing_ok=True)
+                    self.flags("src/app.js", source + "\n", what)
+        (self.repo / "src/app.js").unlink()
+        self.assertEqual(self.clean("src/app.js", "// fetch(url) is not used here\u2028const x = 1;\n"), 1)
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.

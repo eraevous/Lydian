@@ -226,7 +226,7 @@ def repository_commands(root, config, policy):
 
 # YAML line breaks plus the Unicode ones Python's splitlines() honours: keys are looked for on every
 # piece any of them could start.
-LINE_BREAKS = re.compile(r"[\r\x0b\x0c\x1c-\x1e\x85  ]")
+LINE_BREAKS = re.compile(r"[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 # The only YAML escapes that can spell a letter (\x, \u, \U in a double-quoted scalar) and an escaped
 # line break, which joins two lines with nothing between them ("hoo\<newline>ks" is hooks).
 LETTER_ESCAPE = re.compile(r"\\(?:[xuU]|$)")
@@ -861,6 +861,9 @@ def _regex_can_start(code):
     return bool(word) and not word.group(1) and word.group(2) in REGEX_KEYWORDS
 
 
+JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
+
+
 def _scan_code(text, i, python, nested):
     """Scan from i, keeping code and dropping comments and string contents. Code inside a JS
     template's ${...} or a Python f-string's {...} runs, so it is scanned as code (Codex on #29).
@@ -901,8 +904,9 @@ def _scan_code(text, i, python, nested):
             i = n if i < 0 else i
             continue
         if not python and text.startswith("//", i):
-            i = text.find("\n", i)
-            i = n if i < 0 else i
+            # Any JS line terminator ends it: \n, \r, U+2028, U+2029 (Codex on #33, b5ca078).
+            end = JS_LINE_END.search(text, i)
+            i = end.start() if end else n
             continue
         if not python and text.startswith("/*", i):
             end = text.find("*/", i + 2)
@@ -913,7 +917,7 @@ def _scan_code(text, i, python, nested):
             # A regex literal: skip it whole, so a quote inside (/can't/) isn't read as a string
             # that swallows the code after it (Codex security review on #29).
             j, in_class = i + 1, False
-            while j < n and text[j] != "\n":
+            while j < n and text[j] not in "\n\r\u2028\u2029":
                 if text[j] == "\\":
                     j += 2
                     continue
@@ -1840,9 +1844,9 @@ SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 # Whitespace and comments between the keyword and the string, written so no character can be
 # matched two ways (CodeQL flagged exponential backtracking in /\*.*?\*/ repeated): one whitespace
-# character, an unrolled /* */ comment, or a // comment to its newline; then an optional "(" with
+# character, an unrolled /* */ comment, or a // comment to its line terminator; then an optional "(" with
 # the same again.
-_GAP = r"(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*\n)*"
+_GAP = r"(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029])*"
 IMPORT_GAP = _GAP + r"(?:\(" + _GAP + r")?"
 # No space needed before the string, and comments may sit between (import"https://x",
 # from/**/"https://x"; Codex security review on #33, 23ed2ee).
