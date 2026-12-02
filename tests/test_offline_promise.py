@@ -379,6 +379,20 @@ class OfflinePromise(unittest.TestCase):
         # An HTML attribute isn't CSS: a backslash there is a path separator, so the host is "cdn".
         self.flags("src/i.html", '<img src="https://cdn\\.example.com/x.png">\n', "absolute-url cdn")
 
+    def test_jsx_text_apostrophes_hide_nothing(self):
+        # Codex on #33 (854114a): apostrophes in JSX text aren't string quotes, so a pair of them
+        # can't hide the handler between them.
+        for rel, source in [("src/c.jsx", "const C = () => {\n  return <div>Don't <button onClick={() => fetch(url)}>Load</button> until it's ready</div>;\n};"),
+                            ("src/c.tsx", "export const C = () => (\n  <p>It's <b>{fetch(url) && 'x'}</b> isn't it</p>\n);"),
+                            ("src/c.jsx", "const C = () => <>Don't {new WebSocket(u)} won't</>;")]:
+            with self.subTest(source=source[:40]):
+                for stale in ("src/c.jsx", "src/c.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "src/c.")
+        for stale in ("src/c.jsx", "src/c.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/c.jsx", "const C = () => <div title=\"a 'b'\">Don't {load(url)} it's fine, if a < b</div>;\n"), 1)
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.

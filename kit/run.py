@@ -2101,6 +2101,64 @@ def _offline_script(text, same_origin):
     return found
 
 
+JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn))\s*<(?=[A-Za-z_$>])")
+
+
+def _jsx_view(text):
+    """The text with JSX text nodes blanked (newlines kept) and everything else as it was: tags,
+    attribute values and {...} expressions stay, so the JS scanner reads them as code and strings.
+    Iterative, so deep nesting can't exhaust the stack."""
+    chars, n, i = list(text), len(text), 0
+    for start in JSX_START.finditer(text):
+        j = text.index("<", start.start())
+        if j < i:
+            continue          # inside an element already read
+        depth, mode = 0, "tag"
+        while j < n:
+            if mode == "tag":
+                if text.startswith("<>", j):
+                    j, depth, mode = j + 2, depth + 1, "children"
+                    continue
+                name = re.compile(r"<[A-Za-z_$][\w.$:-]*").match(text, j)
+                if not name:
+                    break
+                j, mode = name.end(), "attrs"
+            elif mode == "attrs":
+                c = text[j]
+                if text.startswith("/>", j):
+                    j += 2
+                    if not depth:
+                        break
+                    mode = "children"
+                elif c == ">":
+                    j, depth, mode = j + 1, depth + 1, "children"
+                elif c == "{":
+                    j = _scan_code(text, j + 1, False, True)[1]
+                elif c in "\"'":
+                    end = text.find(c, j + 1)
+                    j = n if end < 0 else end + 1
+                else:
+                    j += 1
+            else:
+                c = text[j]
+                if c == "{":
+                    j = _scan_code(text, j + 1, False, True)[1]
+                elif text.startswith("</", j):
+                    end = text.find(">", j)
+                    j = n if end < 0 else end + 1
+                    depth -= 1
+                    if not depth:
+                        break
+                elif c == "<" and re.match(r"<[A-Za-z_$>]", text[j:j + 2]):
+                    mode = "tag"
+                else:
+                    if c != "\n":
+                        chars[j] = " "
+                    j += 1
+        i = j
+    return "".join(chars)
+
+
 def _offline_web(text, same_origin, markup):
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
@@ -2122,6 +2180,10 @@ def _offline_web(text, same_origin, markup):
                  for api in _offline_script(part, same_origin)]
     else:
         found = _offline_script(text, same_origin)
+        # JSX text isn't JS: its apostrophes (Don't ... it's) would pair up as a string and hide the
+        # {...} between them. A second reading blanks JSX text first; its findings are added, so a
+        # misread (a TS cast taken for a tag) can only add, never hide (Codex on #33, 854114a).
+        found += [api for api in _offline_script(_jsx_view(text), same_origin) if api not in found]
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     return found + _absolute_urls(text)
