@@ -47,6 +47,24 @@ def within(root, value):
     return path
 
 
+def walk_checkout(root):
+    """os.walk over the checkout, never descending into .git; yields (folder Path, dirnames, filenames)."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        yield Path(dirpath), dirnames, filenames
+
+
+def settings_json(root, rel, want_object=True):
+    """Parse a guarded JSON file, failing with its repository-relative name (never its content)."""
+    try:
+        body = json.loads(within(root, rel).read_text(encoding="utf-8"))
+    except ValueError:   # includes UnicodeDecodeError
+        raise KitError(f"{rel} is not valid JSON")
+    if want_object and not isinstance(body, dict):
+        raise KitError(f"{rel} must be a JSON object")
+    return body
+
+
 def command(root, argv, input_text="", timeout=30, discard_output=False):
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
         raise KitError("command must be a nonempty argv array")
@@ -381,8 +399,7 @@ def guard_never_tracked(root, mapping, repository):
     wanted = {norm(n) for n in names}
     if not wanted:
         return 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
+    for _here, dirnames, filenames in walk_checkout(root):
         if any(norm(n) in wanted for n in dirnames + filenames):
             # The name is the suite's own, but the path is repository text, so it is not echoed.
             raise KitError("repository has committed a folder this suite says must never be committed "
@@ -424,9 +441,7 @@ def guard_agent_paths(root, names):
     for rel in (".claude", ".claude/settings.json", ".claude/settings.local.json", ".mcp.json"):
         if (root / rel).is_symlink():
             raise KitError("a guarded agent-settings path is a symlink")
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
-        here = Path(dirpath)
+    for here, dirnames, filenames in walk_checkout(root):
         at_root = here == root
         for d in dirnames:
             if norm(d) == ".claude" and not (at_root and d == ".claude"):
@@ -468,25 +483,15 @@ def guard_fingerprints(root, allowed, extras):
     """
     checked = 0
     # An MCP config starts programs too (Copilot on #7: anything that changes what runs counts).
-    mcp = within(root, ".mcp.json")
-    if mcp.is_file():
-        try:
-            digest = canonical(json.loads(mcp.read_text(encoding="utf-8")))
-        except ValueError:
-            raise KitError(".mcp.json is not valid JSON")
+    if within(root, ".mcp.json").is_file():
+        digest = canonical(settings_json(root, ".mcp.json", want_object=False))
         if digest not in extras:
             raise KitError(f".mcp.json {digest[:12]} is not on the central allowlist")
         checked += 1
     for rel in (".claude/settings.json", ".claude/settings.local.json"):
-        path = within(root, rel)
-        if not path.is_file():
+        if not within(root, rel).is_file():
             continue
-        try:
-            settings = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            raise KitError(f"{rel} is not valid JSON")
-        if not isinstance(settings, dict):
-            raise KitError(f"{rel} must be a JSON object")
+        settings = settings_json(root, rel)
         # Deny by default: any setting besides hooks (env, statusLine, helpers, ...) can change what
         # runs, so each one must match a fingerprint kept here (Copilot on #7: an "env" PYTHONPATH
         # sent an approved hook to a planted package). Keys are never echoed: positions only.
@@ -551,9 +556,7 @@ def guard_codex_paths(root):
     for rel in (".codex",) + tuple(f".codex/{f}" for f in CODEX_HOOK_FILES):
         if (root / rel).is_symlink():
             raise KitError("a guarded Codex hooks path is a symlink")
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
-        here = Path(dirpath)
+    for here, dirnames, filenames in walk_checkout(root):
         # Copilot on #27: a symlinked .codex anywhere, live (listed but not walked) or dangling (listed
         # among files), can expose hooks CI never read on a machine where its target exists.
         if any(norm(n) == ".codex" and (here / n).is_symlink() for n in dirnames + filenames):
@@ -578,14 +581,8 @@ def guard_codex_hooks(root, allowed):
     rest of config.toml isn't checked here). Returns the number checked."""
     checked = 0
     rel = ".codex/hooks.json"
-    path = within(root, rel)
-    if path.is_file():
-        try:
-            body = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            raise KitError(f"{rel} is not valid JSON")
-        if not isinstance(body, dict):
-            raise KitError(f"{rel} must be a JSON object")
+    if within(root, rel).is_file():
+        body = settings_json(root, rel)
         if set(body) - {"hooks"}:
             # Keys are never echoed. Nothing besides hooks is fingerprinted here, so anything else fails.
             raise KitError(f"{rel} has a key besides hooks, which the guard doesn't know")
