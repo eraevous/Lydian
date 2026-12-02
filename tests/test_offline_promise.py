@@ -319,6 +319,16 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/app.js", "import x from './a.js';\nconst s = '\\x41';\n"), 1)
         (self.repo / "src/app.js").unlink()
         self.assertEqual(self.clean("src/main.go", 'package main\nimport"fmt"\nvar importer = "x"\n'), 1)
+        # Codex on #33 (6f02eb2): an alias or "." may sit right against the path too.
+        for source, what in [('package main\nimport h"net/http"\nfunc f() { h.Get("x") }\n', "http.Get"),
+                             ('package main\nimport ."net/http"\nfunc f() { Get("x") }\n', "net/http dot-import"),
+                             ('package main\nimport."net/http"\nfunc f() { Get("x") }\n', "net/http dot-import"),
+                             ('package main\nimport (\n\th"net/http"\n)\nfunc f() { h.Get("x") }\n', "http.Get")]:
+            with self.subTest(source=source):
+                (self.repo / "src/main.go").unlink(missing_ok=True)
+                self.flags("src/main.go", source, what)
+        (self.repo / "src/main.go").unlink()
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport f"fmt"\nfunc g() { f.Println("x") }\n'), 1)
 
     def test_js_line_terminators_end_comments(self):
         # Codex on #33 (b5ca078): a // comment ends at any JS line terminator (\r, U+2028,

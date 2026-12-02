@@ -2107,7 +2107,8 @@ def _offline_go(text):
     # Import specs only: a single "import [name] path" line, or a line inside an "import ( ... )"
     # block, so an ordinary string elsewhere (return "hello\\n") is never read as one (Codex on
     # #33, d8d1090). Either Go string form counts: "net/http" or `net/http`.
-    spec = r"(?:([\w.]+)[ \t]+)?(\"[^\"\n]*\"|`[^`\n]*`)"
+    # The name may sit right against the path (h"net/http", ."net/http"; Codex on #33, 6f02eb2).
+    spec = r"(?:([\w.]+)[ \t]*)?(\"[^\"\n]*\"|`[^`\n]*`)"
     # Find declarations in a copy whose string contents are blanked (same length, line breaks kept),
     # so `import (. "net/http")` inside a string is never one (Codex on #33, 63621f2); then read
     # the specs from the same span of the real text.
@@ -2117,7 +2118,7 @@ def _offline_go(text):
     # Every declaration, including one after a ";" on the same line (Codex security review on #33).
     # Go allows a line break after "import" (import\n"net/http"; Codex security review on #33).
     # No space is needed before a quoted path (import"net/http"; Codex on #33, ae93ceb).
-    for decl in re.finditer(r"(?:^|(?<=[;\s]))import(?:\s+(?=[\w.])|\s*(?=[\"`]))", masked):
+    for decl in re.finditer(r"(?:^|(?<=[;\s]))import(?:\s+(?=\w)|\s*(?=[.\"`]))", masked):
         one = re.compile(spec).match(bare, decl.end())
         if one:
             specs.append(one.groups(""))
