@@ -1840,17 +1840,24 @@ SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 # No space needed before the string, and comments may sit between (import"https://x",
 # from/**/"https://x"; Codex security review on #33, 23ed2ee).
-ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/)*\(?(?:\s|/\*.*?\*/)*[\"'`]\s*" + URL_HOST)
+ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/|//[^\n]*\n)*\(?(?:\s|/\*.*?\*/|//[^\n]*\n)*[\"'`]\s*" + URL_HOST)
 # image-set() candidates may be bare strings, each a URL (Codex security review on #33).
 IMAGE_SET = re.compile(r"(?i)image-set\(")
 
 
 def _balanced_body(text, start, open_="(", close=")"):
     """The text from start up to the ")" that closes the "(" just before it, skipping quoted
-    strings and nested parentheses (image-set("a(1).png" 1x, type("x") ...); Codex on #33)."""
+    strings, /* */ comments and nested parentheses (image-set("a(1).png" 1x, type("x") ...);
+    Codex on #33)."""
     depth, i, quote = 1, start, None
     while i < len(text):
         c = text[i]
+        if not quote and text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                return text[start:]
+            i = end + 2
+            continue
         if quote:
             if c == "\\":
                 i += 1

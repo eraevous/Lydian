@@ -311,11 +311,21 @@ class OfflinePromise(unittest.TestCase):
                 self.flags(rel, source + "\n", "absolute-url cdn.example.com")
         # Codex on #33 (1eaef4c): a ")" inside a candidate or a type() descriptor ends nothing.
         for source in ['a{background-image:image-set("local(1).png" 1x, "https://cdn.example.com/x.png" 2x)}',
-                       'a{background-image:image-set("a.avif" type("image/avif"), "https://cdn.example.com/x.png" 1x)}']:
+                       'a{background-image:image-set("a.avif" type("image/avif"), "https://cdn.example.com/x.png" 1x)}',
+                       # Codex on #33 (16d5d8c): a ")" inside a CSS comment ends nothing either.
+                       'a{background-image:image-set(/* ) */ "https://cdn.example.com/x.png" 1x)}']:
             with self.subTest(source=source):
                 self.flags("src/s.css", source + "\n", "absolute-url cdn.example.com")
         (self.repo / "src/s.css").unlink()
+        # Codex on #33 (16d5d8c): a line comment between the keyword and the literal.
+        for source in ['import // CDN module\n"https://cdn.example.com/x.js";',
+                       'export * from // CDN\n"https://cdn.example.com/x.js";']:
+            with self.subTest(source=source):
+                (self.repo / "src/app.js").unlink(missing_ok=True)
+                self.flags("src/app.js", source + "\n", "absolute-url cdn.example.com")
+        (self.repo / "src/app.js").unlink()
         self.assertEqual(self.clean("src/app.js", 'import x from"./local.js";\n'), 1)
+        self.assertEqual(self.clean("src/app.js", 'import x from // see "https://docs.example.com"\n"./local.js";\n'), 1)
 
     def test_script_tag_attributes_and_svelte_handlers(self):
         # Codex on #33 (781ce81).
