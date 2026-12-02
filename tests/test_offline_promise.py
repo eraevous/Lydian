@@ -63,6 +63,10 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.py", "import importlib\nm = importlib.import_module('requests')\n", "requests")
         self.flags("src/a.py", "import urllib\nurllib.request.urlopen('x')\n", "urllib.request")
         self.flags("src/a.py", "import asyncio\nasyncio.open_connection('h', 1)\n", "asyncio.open_connection")
+        # Codex on #33 (5fb9fdd): the module name passed as the name= keyword.
+        self.flags("src/a.py", "import importlib\ns = importlib.import_module(name='socket')\n", "socket")
+        self.flags("src/a.py", "s = __import__(name='socket')\n", "socket")
+        self.assertEqual(self.clean("src/a.py", "import importlib\nm = importlib.import_module(name='json')\n"), 1)
 
     def test_python_decoys_pass(self):
         # urllib.parse is string handling; a word in a string or comment is not an import; a local

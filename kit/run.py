@@ -1899,15 +1899,17 @@ def _offline_python(text):
             names += [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             names += [node.module] + [f"{node.module}.{a.name}" for a in node.names]
-        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant) \
-                and isinstance(node.args[0].value, str):
+        elif isinstance(node, ast.Call) and isinstance(first := (node.args[0] if node.args else next(
+                (k.value for k in node.keywords if k.arg == "name"), None)), ast.Constant) \
+                and isinstance(first.value, str):
             func = node.func
             called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
             # Through any alias too (from importlib import import_module as im; Codex security review
             # on #33, f8ed6d4).
             targets = bound.get(func.id, set()) if isinstance(func, ast.Name) else set()
             if called in ("__import__", "import_module") or targets & {"importlib.import_module", "builtins.__import__"}:
-                names.append(node.args[0].value)
+                # The name= keyword too (Codex on #33, 5fb9fdd).
+                names.append(first.value)
         elif isinstance(node, ast.Attribute):
             parts, cur = [], node
             while isinstance(cur, ast.Attribute):
