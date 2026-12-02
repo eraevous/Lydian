@@ -362,6 +362,89 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/main.go", 'package main\nimport "net/http"\n'
                                     '// http.Get would be a client\nfunc main() { http.ListenAndServe("127.0.0.1:8080", nil) }\n'), 1)
 
+    # --- Ordinary forms found by a fresh-context review (HO-LYD-20261202-4P34) ------------------
+
+    def test_framework_bound_attributes_fail(self):
+        for rel, text in [("src/a.jsx", "export const A = ({id}) => <img src={`https://example.com/${id}.png`} />;\n"),
+                          ("src/a.jsx", "export const A = () => <img src={'https://example.com/a.png'} />;\n"),
+                          ("src/a.svelte", '<img src={"https://example.com/a.png"} alt="">\n'),
+                          ("src/a.vue", "<template><img :src=\"'https://example.com/a.png'\"></template>\n"),
+                          ("src/a.vue", '<template><img :src="`https://example.com/${id}.png`"></template>\n')]:
+            with self.subTest(rel=rel, text=text):
+                self.flags(rel, text, "absolute-url example.com")
+
+    def test_framework_bound_relative_attributes_pass(self):
+        self.assertEqual(self.clean("src/a.jsx", "export const A = ({id}) => <img src={`/avatars/${id}.png`} />;\n"), 1)
+        self.assertEqual(self.clean("src/a.vue", "<template><img :src=\"'./a.png'\"></template>\n"), 2)
+
+    def test_dom_apis_given_a_literal_url_fail(self):
+        for text in ["s.setAttribute('src', 'https://cdn.example.com/lib.js');\n",
+                     "Object.assign(document.createElement('script'), { src: 'https://cdn.example.com/lib.js' });\n",
+                     "new Audio('https://cdn.example.com/ding.mp3').play();\n",
+                     "new Worker('https://cdn.example.com/w.js');\n",
+                     "importScripts('https://cdn.example.com/lib.js');\n"]:
+            with self.subTest(text=text):
+                self.flags("src/app.js", text, "absolute-url cdn.example.com")
+
+    def test_dom_apis_given_a_relative_url_pass(self):
+        self.assertEqual(self.clean("src/app.js", "s.setAttribute('src', './lib.js');\nnew Audio('/ding.mp3');\n"
+                                    "importScripts('lib.js');\nconst o = { src: 'a.png' };\n"), 1)
+
+    def test_import_map_fails(self):
+        self.flags("src/a.html", '<script type="importmap">{"imports": {"vue": "https://unpkg.com/vue@3/dist/vue.esm-browser.js"}}'
+                   "</script><script type=\"module\">import { createApp } from 'vue'</script>\n", "absolute-url unpkg.com")
+
+    def test_local_import_map_passes(self):
+        self.assertEqual(self.clean("src/a.html", '<script type="importmap">{"imports": {"vue": "./vendor/vue.js"}}</script>\n'), 1)
+
+    def test_python_event_loop_connections_fail(self):
+        for call in ("create_connection(lambda: P(), 'example.com', 80)", "create_server(lambda: P(), '0.0.0.0', 80)",
+                     "create_datagram_endpoint(lambda: P(), remote_addr=('h', 53))", "sock_connect(s, ('h', 80))"):
+            with self.subTest(call=call):
+                self.flags("src/a.py", "import asyncio\nasync def m():\n    loop = asyncio.get_running_loop()\n"
+                           f"    await loop.{call}\n", "asyncio loop." + call.split("(")[0])
+
+    def test_python_create_connection_without_asyncio_passes(self):
+        # A database pool's own create_connection is not the event loop's.
+        self.assertEqual(self.clean("src/a.py", "def m(pool):\n    return pool.create_connection('db')\n"), 1)
+
+    def test_go_other_stdlib_network_calls_fail(self):
+        self.flags("src/main.go", 'package main\nimport "crypto/tls"\nfunc f() { tls.Dial("tcp", "x:443", nil) }\n', "tls.Dial")
+        self.flags("src/main.go", 'package main\nimport "net"\nfunc f() { net.LookupHost("example.com") }\n', "net.LookupHost")
+        self.flags("src/main.go", 'package main\nimport "net/smtp"\nfunc f() { smtp.SendMail("x:25", nil, "a", nil, nil) }\n',
+                   "smtp.SendMail")
+
+    def test_go_tls_config_passes(self):
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport "crypto/tls"\nvar c = &tls.Config{}\n'), 1)
+
+    def test_methods_named_fetch_pass(self):
+        for rel, text in [("src/a.ts", "class Repo { async fetch(id: string) { return this.db.get(id); } }\n"),
+                          ("src/a.js", "export const store = { fetch(id) { return cache[id]; } };\n"),
+                          ("src/a.ts", "interface Api { fetch(id: string): Promise<Item>; }\n"),
+                          ("src/a.ts", "class Repo {\n  public fetch(id: string): Item {\n    return this.items[id];\n  }\n}\n")]:
+            with self.subTest(text=text):
+                for old in (self.repo / "src").iterdir():
+                    old.unlink()
+                self.assertEqual(self.clean(rel, text), 1)
+
+    def test_fetch_calls_beside_a_colon_or_brace_still_fail(self):
+        for text in ["const r = c ? fetch(u) : x;\n", "const r = c ?\n  fetch(u)\n  : x;\n",
+                     "if (ok) { fetch(u) }\n", "const o = { r: fetch(u) };\n",
+                     "go();\nfetch(u)\n{ done(); }\n"]:
+            with self.subTest(text=text):
+                self.flags("src/app.js", text, "fetch")
+
+    def test_url_parsing_and_css_namespace_pass(self):
+        self.assertEqual(self.clean("src/a.js", "const u = new URL('https://example.com/a?b=1');\n"
+                                    "test(isValidUrl('https://example.com'));\n"), 1)
+        self.assertEqual(self.clean("src/a.py", "normalize_url('https://example.com/x')\n"), 2)
+        self.assertEqual(self.clean("src/a.css", "@namespace svg url(http://www.w3.org/2000/svg);\n"), 3)
+
+    def test_css_url_after_namespace_and_uppercase_url_still_fail(self):
+        self.flags("src/a.css", "@namespace svg url(http://www.w3.org/2000/svg);\n"
+                   "a { background: url(https://example.com/a.png) }\n", "absolute-url example.com")
+        self.flags("src/a.css", "a { background: URL(https://example.com/a.png) }\n", "absolute-url example.com")
+
     # --- Allowlist ------------------------------------------------------------------------------
 
     def test_allowlist_line_clears_only_its_path_and_match(self):

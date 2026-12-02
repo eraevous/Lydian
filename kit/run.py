@@ -1817,6 +1817,8 @@ OFFLINE_PY_FORBIDDEN = ("socket", "socketserver", "http.client", "http.server", 
                         "smtplib", "poplib", "imaplib", "nntplib", "telnetlib", "xmlrpc.client",
                         "xmlrpc.server", "grpc", "paramiko", "pycurl", "asyncio.open_connection",
                         "asyncio.start_server")
+OFFLINE_PY_LOOP = ("create_connection", "create_server", "create_datagram_endpoint", "create_unix_connection",
+                   "sock_connect", "start_tls")
 OFFLINE_JS_EXT = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx")
 OFFLINE_MARKUP_EXT = (".html", ".htm", ".vue", ".svelte", ".svg")
 OFFLINE_CSS_EXT = (".css", ".scss", ".less")
@@ -1830,14 +1832,23 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 # A special scheme takes any number of separators (http:/host and http:host resolve to
 # http://host against another scheme's base; Codex security review on #33, bc44b3c).
 URL_HOST = r"(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
+# A framework binding may wrap the value in braces or a second quote (JSX src={'https://x'}, Svelte
+# src={"https://x"}, Vue :src="'https://x'"; fresh-context review, HO-LYD-20261202-4P34).
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
-                           r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
+                           r"\s*=\s*\{?\s*(?:\\?[\"'`]\s*){0,2}" + URL_HOST)
+# DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
+# in an object literal, new Audio/Image/Worker(...) and importScripts(...) (HO-LYD-20261202-4P34).
+ABSOLUTE_LOADER = re.compile(r"(?:\bsetAttribute\s*\(\s*[\"'`](?:src|href|action|formaction|poster|data|background|manifest)"
+                             r"[\"'`]\s*,|(?<![\w$])(?:src|href)\s*:|\bnew\s+(?:Audio|Image|Worker|SharedWorker)\s*\(|"
+                             r"(?<![\w$.])importScripts\s*\()\s*[\"'`]\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
 # security review on #33, bc44b3c).
 SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
-ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
+# url( needs a left boundary, and new URL(...) only parses (isValidUrl("https://x"), new URL(...);
+# HO-LYD-20261202-4P34).
+ABSOLUTE_CSS = re.compile(r"(?i)(?:(?<![\w$-])(?<!new )(?<!new\t)url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 # No space needed before the string, and comments may sit between (import"https://x",
 # from/**/"https://x"; Codex security review on #33, 23ed2ee).
 ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/|//[^\n]*\n)*\(?(?:\s|/\*.*?\*/|//[^\n]*\n)*[\"'`]\s*" + URL_HOST)
@@ -1875,7 +1886,11 @@ def _balanced_body(text, start, open_="(", close=")"):
     return text[start:]
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
              "DefaultClient", "DefaultTransport", "Transport")
-GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer")
+GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer", "LookupHost", "LookupIP", "LookupAddr",
+          "LookupCNAME", "LookupMX", "LookupNS", "LookupTXT", "LookupSRV", "LookupPort")
+# crypto/tls and net/smtp clients (HO-LYD-20261202-4P34); tls.Config alone makes no connection.
+GO_TLS = ("Dial", "DialWithDialer", "Dialer")
+GO_SMTP = ("Dial", "SendMail")
 
 
 def _offline_python(text):
@@ -1926,6 +1941,13 @@ def _offline_python(text):
         for f in OFFLINE_PY_FORBIDDEN:
             if (name == f or name.startswith(f + ".")) and f not in found:
                 found.append(f)
+    # Protocol-style asyncio goes through the event loop (loop.create_connection(...)); only in a
+    # file that imports asyncio, so a pool's own create_connection passes (HO-LYD-20261202-4P34).
+    if any(n == "asyncio" or n.startswith("asyncio.") for n in names):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in OFFLINE_PY_LOOP and f"asyncio loop.{node.func.attr}" not in found:
+                found.append(f"asyncio loop.{node.func.attr}")
     return found
 
 
@@ -1986,8 +2008,11 @@ def _absolute_urls(text):
 
 
 def _absolute_urls_raw(text):
+    # An @namespace URI is a name, never fetched (@namespace svg url(http://www.w3.org/2000/svg)).
+    css = re.sub(r"(?i)@namespace\b[^;{}]*;", ";", text)
     found = [f"absolute-url {m.group(1).lower()}"
-             for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
+             for pattern, view in ((ABSOLUTE_ATTR, text), (ABSOLUTE_IMPORT, text), (ABSOLUTE_LOADER, text),
+                                   (ABSOLUTE_CSS, css)) for m in pattern.finditer(view)]
     for m in IMAGE_SET.finditer(text):
         found += [f"absolute-url {h.group(1).lower()}"
                   for h in re.finditer(r"[\"']\s*" + URL_HOST, _balanced_body(text, m.end()))]
@@ -2012,6 +2037,23 @@ def _srcset_urls(text):
     return found
 
 
+def _method_definition(code, m):
+    """A bare fetch(...) that defines a method rather than calling one: a body follows the
+    parameters (fetch(id) { ... }), or a type follows them at the start of a class or interface
+    member (fetch(id: string): Item;). c ? fetch(u) : x is still a call (HO-LYD-20261202-4P34)."""
+    if code[m.start():m.start() + 5] != "fetch":
+        return False
+    paren = code.index("(", m.start())
+    body = _balanced_body(code, paren + 1)
+    rest = code[paren + 2 + len(body):]
+    after = rest.lstrip()
+    before = code[:m.start()].rstrip()
+    member = not before or before[-1] in "{};,*" or re.search(
+        r"(?<![\w$.])(?:async|public|private|protected|static|readonly|abstract|override|get|set)$", before)
+    # The body's "{" on the same line: after a line break, ASI could make it a block after a call.
+    return bool(member) and (re.match(r"[ \t]*\{", rest) is not None or after.startswith(":"))
+
+
 def _offline_script(text, same_origin):
     code = code_only(text, False)
     found = []
@@ -2019,6 +2061,8 @@ def _offline_script(text, same_origin):
     # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
     for m in re.finditer(r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+        if _method_definition(code, m):
+            continue
         if same_origin and m.group(2):
             literals = literals if literals is not None else _literal_values(text)
             values = literals.get(int(m.group(2), 16), set())
@@ -2064,6 +2108,9 @@ def _offline_web(text, same_origin, markup):
                    re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
+        # An import map's targets load when a bare specifier is imported (HO-LYD-20261202-4P34).
+        for body in re.findall(r"(?is)<script\b[^>]*\btype\s*=\s*[\"']?\s*importmap\b[^>]*>(.*?)(?:</script\s*>|$)", text):
+            found += [f"absolute-url {h.group(1).lower()}" for h in re.finditer(r"[\"']\s*" + URL_HOST, body)]
     else:
         found = _offline_script(text, same_origin)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
@@ -2106,15 +2153,17 @@ def _offline_go(text):
     # rather than decode Go strings here (Codex security review on #33, 367ac4d).
     if any(literal.startswith('"') and "\\" in literal for _, literal in specs):
         found.append("escaped import path")
-    imports = [(alias, literal[1:-1]) for alias, literal in specs if literal[1:-1] in ("net/http", "net")]
-    aliases = {"net/http": set(), "net": set()}
+    imports = [(alias, literal[1:-1]) for alias, literal in specs
+               if literal[1:-1] in ("net/http", "net", "crypto/tls", "net/smtp")]
+    aliases = {"net/http": set(), "net": set(), "crypto/tls": set(), "net/smtp": set()}
     for alias, path in imports:
         alias = alias.strip()
         if alias == ".":
             found.append(f"{path} dot-import")
         elif alias != "_":
             aliases[path].add(alias or path.rsplit("/", 1)[-1])
-    for path, members, label in (("net/http", GO_CLIENT, "http"), ("net", GO_NET, "net")):
+    for path, members, label in (("net/http", GO_CLIENT, "http"), ("net", GO_NET, "net"),
+                                 ("crypto/tls", GO_TLS, "tls"), ("net/smtp", GO_SMTP, "smtp")):
         for alias in aliases[path]:
             for member in members:
                 if re.search(r"(?<![\w.])" + re.escape(alias) + r"\s*\.\s*" + member + r"\b", code):
