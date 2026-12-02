@@ -2000,18 +2000,25 @@ def _absolute_urls(text):
     # (<img src=https://x\nalt=y>; Codex on #33, fedda3a).
     def squeeze(v):
         return re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: re.sub(r"[\t\n\r]", "", m.group(0)), v)
-    for view in dict.fromkeys(views + tuple(squeeze(v) for v in views)):
-        found += _absolute_urls_raw(view)
+    # CSS url() and image-set() values are read only from the CSS-decoded views, and HTML
+    # attributes and JS imports only from the others: a browser decodes CSS escapes before it parses
+    # a url() (cdn\.example.com is cdn.example.com), but not in an attribute, where "\" is a path
+    # separator (Codex on #33, 86590fe).
+    # The same text can be both (no escapes), so each view keeps the reading(s) it came from.
+    # views is the six decodings, then the same six edge-stripped: the last three of each six are CSS.
+    kinds = [(v, i % 6 >= 3) for i, v in enumerate(views)]
+    for view, css in dict.fromkeys(kinds + [(squeeze(v), css) for v, css in kinds]):
+        found += _absolute_urls_raw(view, css)
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
     return found + _srcset_urls(text)
 
 
-def _absolute_urls_raw(text):
+def _absolute_urls_raw(text, css):
     found = [f"absolute-url {m.group(1).lower()}"
-             for pattern in (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_CSS) for m in pattern.finditer(text)]
-    for m in IMAGE_SET.finditer(text):
+             for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT)) for m in pattern.finditer(text)]
+    for m in IMAGE_SET.finditer(text if css else ""):
         found += [f"absolute-url {h.group(1).lower()}"
                   for h in re.finditer(r"[\"']\s*" + URL_HOST, _balanced_body(text, m.end()))]
     return found
@@ -2036,6 +2043,30 @@ def _srcset_urls(text):
     return found
 
 
+def _replaces_value(code, i):
+    """Whether the rest of a fetch's first argument, from i (just after "'/api/' +") to its top-level
+    "," or ")", holds an operator that can hand fetch some other value than the prefixed string:
+    a ternary, &&, || or ?? ('/api/' + r ? 'https://x' : y; Codex on #33, 86590fe). Inside
+    brackets they only build the appended part, so only the top level counts. Strings are already
+    digests, so their contents can't forge one."""
+    depth = 0
+    while i < len(code):
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if not depth:
+                return False
+            depth -= 1
+        elif c == "," and not depth:
+            return False
+        elif not depth and (code.startswith("&&", i) or code.startswith("||", i)
+                            or (c == "?" and not re.match(r"\?\.(?!\d)", code[i:i + 3]))):
+            return True
+        i += 1
+    return True
+
+
 def _offline_script(text, same_origin):
     code = code_only(text, False)
     found = []
@@ -2056,7 +2087,8 @@ def _offline_script(text, same_origin):
             # any control character fails closed too (Codex security review on #33).
             if values and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or URL_CONTROLS.search(v)
                                   or (safe and not safe.search(v))
-                                  for v in values):
+                                  for v in values) \
+                    and not (safe and _replaces_value(code, m.end())):
                 continue
         found.append("fetch")
     # (fetch)(...) and (globalThis.fetch)(...): grouping leaves a direct call (Codex security review

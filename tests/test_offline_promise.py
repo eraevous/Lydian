@@ -362,6 +362,23 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/s.css").unlink()
         self.assertEqual(self.clean("src/s.css", 'a{background:url("local\\\n.png")}\n'), 1)
 
+    def test_css_escaped_hosts_are_decoded_first(self):
+        # Codex on #33 (86590fe): a CSS escape in a url() host is decoded before the host is read,
+        # so the raw spelling doesn't add a host fragment ("cdn") the allow line can't name.
+        self.config["allow"] = [{"path": "src/s.css", "match": "absolute-url cdn.example.com", "reason": "logo"}]
+        for source in ['a{background:url("https://cdn\\.example.com/x.png")}',
+                       'a{background:url("https://cdn\\2e example.com/x.png")}',
+                       "a{background-image:image-set('https://cdn\\.example.com/x.png' 1x)}"]:
+            with self.subTest(source=source):
+                self.assertEqual(self.clean("src/s.css", source + "\n"), 1)
+        (self.repo / "src/s.css").unlink()
+        self.config["allow"] = []
+        # The decoded host is still found.
+        self.flags("src/s.css", 'a{background:url("https://cdn\\.example.com/x.png")}\n', "absolute-url cdn.example.com")
+        (self.repo / "src/s.css").unlink()
+        # An HTML attribute isn't CSS: a backslash there is a path separator, so the host is "cdn".
+        self.flags("src/i.html", '<img src="https://cdn\\.example.com/x.png">\n', "absolute-url cdn")
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.
@@ -424,6 +441,14 @@ class OfflinePromise(unittest.TestCase):
     def test_relative_prefix_concatenation(self):
         self.config["same_origin_fetch"] = True
         self.assertEqual(self.clean("src/app.js", "fetch('/api/' + route, {cache: 'no-store'});\n"), 1)
+        # Codex on #33 (86590fe): an operator that can replace the prefixed value fails closed.
+        for arg in ("'/api/' + route ? 'https://evil.example/x' : '/fallback'", "'/api/' + route && externalUrl",
+                    "'/api/' + a || b", "'/api/' + a ?? b"):
+            with self.subTest(arg=arg):
+                self.flags("src/app.js", f"fetch({arg});\n", "fetch")
+        for arg in ("'/api/' + (ok ? 'a' : 'b')", "'/api/' + obj?.id", "'/api/' + f(a, b), {method: 'POST'}"):
+            with self.subTest(arg=arg):
+                self.assertEqual(self.clean("src/app.js", f"fetch({arg});\n"), 1)
         for arg in ("'/' + host", "'api' + rest", "base + '/api'"):
             with self.subTest(arg=arg):
                 self.flags("src/app.js", f"fetch({arg});\n", "fetch")
