@@ -302,6 +302,24 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", what)
 
+    def test_escaped_module_specifiers_and_tight_go_import(self):
+        # Codex on #33 (ae93ceb): JS escapes in a module specifier fail closed; Go needs no space
+        # between import and its path.
+        for rel, source, what in [("src/app.js", "import '\\x68ttps://cdn.example.com/m.js';", "escaped module specifier"),
+                                  ("src/app.js", "import x from '\\u002f/cdn.example.com/m.js';", "escaped module specifier"),
+                                  ("src/app.js", "const m = await import('\\x2f\\x2fcdn.example.com/m.js');", "escaped module specifier"),
+                                  ("src/main.go", 'package main\nimport"net/http"\nfunc f() { http.Get("x") }\n', "http.Get"),
+                                  ("src/main.go", 'package main\nimport`net/http`\nfunc f() { http.Get("x") }\n', "http.Get")]:
+            with self.subTest(source=source):
+                for stale in ("src/app.js", "src/main.go"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+        for stale in ("src/app.js", "src/main.go"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/app.js", "import x from './a.js';\nconst s = '\\x41';\n"), 1)
+        (self.repo / "src/app.js").unlink()
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport"fmt"\nvar importer = "x"\n'), 1)
+
     def test_tight_module_imports_and_image_set(self):
         # Codex security review on #33 (23ed2ee).
         for rel, source in [("src/app.js", 'import"https://cdn.example.com/x.js";'),

@@ -1845,6 +1845,10 @@ ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/|//[
 IMAGE_SET = re.compile(r"(?i)image-set\(")
 
 
+ESCAPED_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/|//[^\n]*\n)*\(?(?:\s|/\*.*?\*/|//[^\n]*\n)*"
+                            r"(?:\"[^\"\n]*\\|'[^'\n]*\\|`[^`]*\\)")
+
+
 def _balanced_body(text, start, open_="(", close=")"):
     """The text from start up to the ")" that closes the "(" just before it, skipping quoted
     strings, /* */ comments and nested parentheses (image-set("a(1).png" 1x, type("x") ...);
@@ -1984,6 +1988,9 @@ def _absolute_urls(text):
         return re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: re.sub(r"[\t\n\r]", "", m.group(0)), v)
     for view in dict.fromkeys(views + tuple(squeeze(v) for v in views)):
         found += _absolute_urls_raw(view)
+    # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
+    # than decode JS strings here (Codex on #33, ae93ceb).
+    found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
     return found + _srcset_urls(text)
 
 
@@ -2094,7 +2101,8 @@ def _offline_go(text):
     specs = []
     # Every declaration, including one after a ";" on the same line (Codex security review on #33).
     # Go allows a line break after "import" (import\n"net/http"; Codex security review on #33).
-    for decl in re.finditer(r"(?:^|(?<=[;\s]))import\s+(?=[\w.\"`])", masked):
+    # No space is needed before a quoted path (import"net/http"; Codex on #33, ae93ceb).
+    for decl in re.finditer(r"(?:^|(?<=[;\s]))import(?:\s+(?=[\w.])|\s*(?=[\"`]))", masked):
         one = re.compile(spec).match(bare, decl.end())
         if one:
             specs.append(one.groups(""))
