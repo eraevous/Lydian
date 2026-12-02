@@ -1838,14 +1838,20 @@ ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|d
 # security review on #33, bc44b3c).
 SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
+# Whitespace and comments between the keyword and the string, written so no character can be
+# matched two ways (CodeQL flagged exponential backtracking in /\*.*?\*/ repeated): one whitespace
+# character, an unrolled /* */ comment, or a // comment to its newline; then an optional "(" with
+# the same again.
+_GAP = r"(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*\n)*"
+IMPORT_GAP = _GAP + r"(?:\(" + _GAP + r")?"
 # No space needed before the string, and comments may sit between (import"https://x",
 # from/**/"https://x"; Codex security review on #33, 23ed2ee).
-ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/|//[^\n]*\n)*\(?(?:\s|/\*.*?\*/|//[^\n]*\n)*[\"'`]\s*" + URL_HOST)
+ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)" + IMPORT_GAP + r"[\"'`]\s*" + URL_HOST)
 # image-set() candidates may be bare strings, each a URL (Codex security review on #33).
 IMAGE_SET = re.compile(r"(?i)image-set\(")
 
 
-ESCAPED_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)(?:\s|/\*.*?\*/|//[^\n]*\n)*\(?(?:\s|/\*.*?\*/|//[^\n]*\n)*"
+ESCAPED_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)" + IMPORT_GAP +
                             r"(?:\"[^\"\n]*\\|'[^'\n]*\\|`[^`]*\\)")
 
 

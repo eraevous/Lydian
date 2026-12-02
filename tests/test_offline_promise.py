@@ -320,6 +320,20 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/app.js").unlink()
         self.assertEqual(self.clean("src/main.go", 'package main\nimport"fmt"\nvar importer = "x"\n'), 1)
 
+    def test_import_patterns_do_not_backtrack(self):
+        # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
+        # must scan in linear time.
+        import time
+        for evil in ["from/*" + "*//*" * 24, "import" + " " * 20000 + "x", "import" + "//\n" * 20000 + "x",
+                     "from" + "/**/" * 20000, "import(" + "/* */" * 20000]:
+            for pattern in (kit.ABSOLUTE_IMPORT, kit.ESCAPED_IMPORT):
+                with self.subTest(evil=evil[:12], pattern=pattern.pattern[:20]):
+                    start = time.monotonic()
+                    pattern.search(evil)
+                    self.assertLess(time.monotonic() - start, 0.5)
+        # Comments still count as gaps.
+        self.assertTrue(kit.ABSOLUTE_IMPORT.search('import /* a ** b */ // c\n ( /**/ "https://cdn.example.com/x.js")'))
+
     def test_tight_module_imports_and_image_set(self):
         # Codex security review on #33 (23ed2ee).
         for rel, source in [("src/app.js", 'import"https://cdn.example.com/x.js";'),
