@@ -332,6 +332,26 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/app.js").unlink()
         self.assertEqual(self.clean("src/app.js", "// fetch(url) is not used here\u2028const x = 1;\n"), 1)
 
+    def test_srcset_whitespace_and_css_continuations(self):
+        # Codex on #33 (e2f5acd): whitespace in srcset (an encoded tab too) separates a URL from its
+        # descriptor, so the finding names the real host and its allow line clears it.
+        self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url cdn.example.com", "reason": "logo"}]
+        for markup in ['<img srcset="https://cdn.example.com&#9;1x">', '<img srcset="https://cdn.example.com\t1x">',
+                       '<img srcset="a.png 1x, https://cdn.example.com&#10;2x">', "<img srcset=https://cdn.example.com&#9;1x>"]:
+            with self.subTest(markup=markup):
+                self.assertEqual(self.clean("src/i.html", markup + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+        self.config["allow"] = []
+        # A backslash before a line break inside a CSS string is a continuation: it goes.
+        for source in ['a{background:url("ht\\\ntps://cdn.example.com/x.png")}',
+                       "a{background:url('https:/\\\r\n/cdn.example.com/x.png')}",
+                       'a{background-image:image-set("ht\\\ntps://cdn.example.com/x.png" 1x)}']:
+            with self.subTest(source=source):
+                (self.repo / "src/s.css").unlink(missing_ok=True)
+                self.flags("src/s.css", source + "\n", "absolute-url cdn.example.com")
+        (self.repo / "src/s.css").unlink()
+        self.assertEqual(self.clean("src/s.css", 'a{background:url("local\\\n.png")}\n'), 1)
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.

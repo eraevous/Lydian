@@ -1834,7 +1834,9 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 # A special scheme takes any number of separators (http:/host and http:host resolve to
 # http://host against another scheme's base; Codex security review on #33, bc44b3c).
 URL_HOST = r"(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
-ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|srcset|data|background|cite|manifest)"
+# srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
+# tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
+ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
@@ -1968,8 +1970,10 @@ def _html_unescape(text):
 
 
 def _css_unescape(text):
-    return re.sub(r"\\([0-9A-Fa-f]{1,6})[ \t\n\r\f]?|\\(.)",
-                  lambda m: chr(min(int(m.group(1), 16), 0x10FFFF) or 0xFFFD) if m.group(1) else m.group(2), text)
+    # A backslash before a line break is a string continuation: both go (Codex on #33, e2f5acd).
+    return re.sub(r"\\(?:\r\n|[\n\r\f])|\\([0-9A-Fa-f]{1,6})[ \t\n\r\f]?|\\(.)",
+                  lambda m: chr(min(int(m.group(1), 16), 0x10FFFF) or 0xFFFD) if m.group(1)
+                  else m.group(2) if m.group(2) is not None else "", text)
 
 
 def _absolute_urls(text):
@@ -2016,12 +2020,13 @@ def _absolute_urls_raw(text):
 def _srcset_urls(text):
     # srcset lists several candidates; any of them can load (Codex on #33). Each value is taken
     # from the raw markup and HTML-decoded exactly once, so &#44; separates and &#32; doesn't end
-    # it (cbeff81), and &amp;sol; stays the text "&sol;" rather than "/" (aa4c16c). A URL parser
-    # drops tabs and line breaks, so they go too.
+    # it (cbeff81), and &amp;sol; stays the text "&sol;" rather than "/" (aa4c16c). Whitespace,
+    # tabs and line breaks included, ends a candidate's URL: it is kept, so the host stops there
+    # (Codex on #33, e2f5acd).
     found = []
     for m in SRCSET.finditer(text):
         raw = next(g for g in m.groups() if g is not None)
-        value = re.sub(r"[\t\n\r]", "", _html_unescape(raw))
+        value = _html_unescape(raw)
         for candidate in value.split(","):
             # A URL parser drops leading C0 controls and spaces from each candidate (Codex security
             # review on #33, 1430e3c).
