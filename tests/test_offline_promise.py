@@ -944,6 +944,23 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.jsx", "const x = '' + <p>fetch(url) isn't run</p>;\n"), 1)
         (self.repo / "src/a.jsx").unlink()
 
+    def test_vue_slot_shorthand_values(self):
+        # Codex on #33 (801d7e8): "#default=" is v-slot:default, whose value is a destructuring
+        # pattern; a default initializer in it runs when the slot is rendered.
+        for source in ["<template><Panel><template #default=\"{ value = fetch('/api/leak') }\">{{ value }}</template></Panel></template>",
+                       "<template><Panel><template #item='{ x = fetch(u) }'>a</template></Panel></template>",
+                       "<template><Panel><template #item.name={x=fetch(u)}>a</template></Panel></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        # Clean decoy: a slot pattern without initializers, and a fragment link.
+        for source in ['<template><Panel><template #default="{ value }">{{ value }}</template></Panel></template>',
+                       '<template><a href="#top">x</a></template>']:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
+        (self.repo / "src/c.vue").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
