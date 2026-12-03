@@ -2226,8 +2226,10 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 # srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
+# A framework binding may wrap the value in braces or a second quote (JSX src={'https://x'}, Svelte
+# src={"https://x"}, Vue :src="'https://x'"; fresh-context review, HO-LYD-20261202-4P34).
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
-                           r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
+                           r"\s*=\s*\{?\s*(?:\\?[\"'`]\s*){0,2}" + URL_HOST)
 # DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
 # in an object literal, new Audio/Image/Worker(...) and importScripts(...) (fresh-context review,
 # HO-LYD-20261202-4P34). A quoted key is the same property, and a global receiver (self.importScripts,
@@ -2244,7 +2246,9 @@ ABSOLUTE_LOADER = re.compile(r"(?:\bsetAttribute\s*\(\s*[\"'`](?:src|href|action
 SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\t\n\f\r \"'>]+))")
 # A link's ping attribute lists URLs that are POSTed to when it is followed (Codex on #33, 7caa9dc).
 PING = re.compile(r"(?i)(?<![\w-])ping\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\t\n\f\r \"'>]+))")
-ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
+# url( needs a left boundary, and new URL(...) only parses a URL (isValidUrl('https://x'),
+# new URL(...); fresh-context review, HO-LYD-20261202-4P34).
+ABSOLUTE_CSS = re.compile(r"(?i)(?:(?<![\w$-])(?<!new\s)url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 # Whitespace and comments between the keyword and the string, written so no character can be
 # matched two ways (CodeQL flagged exponential backtracking in /\*.*?\*/ repeated): one whitespace
 # character, an unrolled /* */ comment, or a // comment to its line terminator; then an optional "(" with
@@ -2467,6 +2471,10 @@ def _absolute_urls(text):
 def _absolute_urls_raw(text, css, drop_split=False):
     def keep(m, within):
         return not (drop_split and within[m.end(1):m.end(1) + 1] in ("\t", "\n", "\r"))
+    if css:
+        # An @namespace URI is a name, never fetched (@namespace svg url(http://www.w3.org/2000/svg);
+        # fresh-context review, HO-LYD-20261202-4P34). Blanked to the same length, so offsets hold.
+        text = re.sub(r"(?i)@namespace\b[^;{}]*;", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
     found = [f"absolute-url {m.group(1).lower()}"
              for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_LOADER))
              for m in pattern.finditer(text) if keep(m, text)]
@@ -2534,6 +2542,25 @@ def _replaces_value(code, i):
     return True
 
 
+def _method_definition(code, start):
+    """A bare fetch(...) at start that defines a method rather than calling one: a body follows the
+    parameters on the same line (fetch(id) { ... }), or a type follows them (fetch(id: string): T;),
+    and it begins a class, object or interface member. c ? fetch(u) : x and { r: fetch(u) } are
+    still calls (fresh-context review, HO-LYD-20261202-4P34)."""
+    if code[start:start + 5] != "fetch":
+        return False
+    paren = re.compile(r"fetch\s*\(").match(code, start)
+    if not paren:
+        return False
+    body = _balanced_body(code, paren.end())
+    rest = code[paren.end() + len(body) + 1:]
+    before = code[:start].rstrip()
+    member = not before or before[-1] in "{};,*" or re.search(
+        r"(?<![\w$.])(?:async|public|private|protected|static|readonly|abstract|override|get|set)$", before)
+    # The body's "{" on the same line: after a line break, ASI could make it a block after a call.
+    return bool(member) and (re.match(r"[ \t]*\{", rest) is not None or rest.lstrip().startswith(":"))
+
+
 def _offline_script(text, same_origin, html=False, ts=False):
     code = code_only(text, False, html, ts)
     found = []
@@ -2544,6 +2571,9 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # top.fetch; Codex on #33, a098f20).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
     for m in re.finditer(r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+        if _method_definition(code, m.start()):
+            approved.add(m.start())
+            continue
         if same_origin and m.group(2):
             literals = literals if literals is not None else _literal_values(text)
             values = literals.get(int(m.group(2), 16), set())
