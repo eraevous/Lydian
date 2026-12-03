@@ -728,6 +728,24 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/a.tsx").unlink()
         self.assertEqual(self.clean("src/a.tsx", "const a = <p title='x'>fetch(url)</p>;\n"), 1)
 
+    def test_unquoted_vue_directive_values(self):
+        # Codex on #33 (8545982): Vue reads an unquoted attribute value as an expression too.
+        for source in ["<template><div v-if=fetch(url)>Loaded</div></template>",
+                       "<template><div :title=fetch(url)>x</div></template>",
+                       "<template><div v-bind:title=fetch(u)>x</div></template>",
+                       "<template><p v-show = fetch(u)>x</p></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        # Clean decoy: a plain unquoted attribute is static text, and a v-pre element's
+        # directives are not compiled.
+        for source in ["<template><div title=fetch(url)>x</div></template>",
+                       "<template><div v-pre v-if=fetch(url)>x</div></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
+        (self.repo / "src/c.vue").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

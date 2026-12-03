@@ -2649,12 +2649,13 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                     bodies.append(scan[start:max(start, end - 1)])
                     i = scan.find(brace, max(end, i + 1))
                 if framework == "vue":
-                    # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
+                    # Directive values are read quoted or not (v-if=fetch(u); Codex on #33, 8545982).
+                # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
                     # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
                     bodies += [_html_unescape(arg) for arg in
                                re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
                     bodies += [tuple(_html_unescape(v) for v in found) for found in
-                               re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]
+                               re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", rest)]
             return bodies
 
         bodies = read(None)
