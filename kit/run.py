@@ -1013,7 +1013,20 @@ def _regex_can_start(code, window=False, ts=False):
     j = word.start()
     while j and stripped[j - 1].isspace():
         j -= 1
-    return not (j and stripped[j - 1] == ".") and word.group(0) in REGEX_KEYWORDS + REGEX_STATEMENT_KEYWORDS
+    if not (j and stripped[j - 1] == ".") and word.group(0) in REGEX_KEYWORDS + REGEX_STATEMENT_KEYWORDS:
+        return True
+    # The label of "break outer" or "continue outer" ends the statement, so a "/" after it (on the
+    # next line, by automatic semicolon insertion) starts a regex (Codex on #33, 1a18208).
+    jump = _trailing_word(stripped[:j])
+    if window and jump and jump.start() < 256:
+        raise _NeedsMore
+    # The label must be on the break's line: after a line break it is an expression of its own.
+    if jump and jump.group(0) in ("break", "continue") and not JS_LINE_END.search(stripped, j, word.start()):
+        k = jump.start()
+        while k and stripped[k - 1].isspace():
+            k -= 1
+        return not (k and stripped[k - 1] == ".")
+    return False
 
 
 JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
@@ -2867,7 +2880,17 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
     return "".join(out) + text[last:]
 
 
-def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
+PREFIXED_RAW_TEXT = re.compile(r"(?i)(</?)([A-Za-z_][\w.-]*:)(script|style)(?=[\t\n\f\r />]|$)")
+
+
+def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, prefixed=True):
+    # In XML (a standalone SVG), a prefix bound to the SVG namespace names the same element, so
+    # <s:script> runs (Codex on #33, 1a18208). Prefixes are not resolved: a reading with every
+    # prefixed script or style tag unprefixed (same length) is added, which can only add.
+    if prefixed and markup and framework is None and PREFIXED_RAW_TEXT.search(text):
+        unprefixed = PREFIXED_RAW_TEXT.sub(lambda m: m.group(1) + m.group(3) + " " * len(m.group(2)), text)
+        return list(dict.fromkeys(_offline_web(text, same_origin, markup, framework, jsx, depth, False)
+                                  + _offline_web(unprefixed, same_origin, markup, framework, jsx, depth, False)))
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:

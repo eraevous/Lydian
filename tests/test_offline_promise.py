@@ -1384,6 +1384,33 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/a.js", source + "\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_regex_after_labelled_break(self):
+        # Codex on #33 (1a18208): "break outer" ends a statement, so after a line break the "/"
+        # starts a regex statement, not a division by the label.
+        for source in ["outer: for (;;) { break outer\n/'/.test(\"x\"); } fetch(\"/api/leak\"); /'/.test(\"x\");",
+                       "l: while (1) { continue l\n/'/; } fetch(u); /'/;"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoy: a property named break, divided, is still division.
+        (self.repo / "src/a.js").unlink()
+        self.assertEqual(self.clean("src/a.js", "const v = o.break / 2 / 1; const w = o.continue / 2 / 1;\n"
+                                                "for (;;) { break\nx / 2 / 1; }\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
+    def test_namespace_prefixed_svg_script(self):
+        # Codex on #33 (1a18208): in a standalone SVG (XML), a prefix bound to the SVG namespace
+        # names the same element: <s:script> runs.
+        for source in ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script>fetch("/api/leak")</s:script></svg>',
+                       '<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script type="text/ecmascript">fetch(u)</s:script></s:svg>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", source + "\n", "fetch")
+        # Clean decoy: a prefixed script element with no call.
+        (self.repo / "src/i.svg").unlink()
+        self.assertEqual(self.clean("src/i.svg", '<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>go()</s:script><s:text>fetch(u) is text</s:text></svg>\n'), 1)
+        (self.repo / "src/i.svg").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
