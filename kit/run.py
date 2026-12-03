@@ -2470,8 +2470,14 @@ MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
 # branch; the attributes are read atomically so many unclosed tags stay linear.
 FOREIGN_SELF_CLOSING = (r"(?!<(?:script|style)(?=[\s/>]|$)(?>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)"
                         r"(?:(?<=[\s\"']/)|(?<=<script/)|(?<=<style/))>)")
+# And a CDATA section is text, so a "</script>" inside one doesn't end the element (Codex on #33,
+# 662611f); HTML raw text has no CDATA, so this holds in foreign content only.
+CDATA_BODY = r"(?:<!\[CDATA\[.*?(?:\]\]>|$)|.)*?"
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS_NO_TEXTAREA.pattern.replace(
-    "|(<(script|style)", "|" + FOREIGN_SELF_CLOSING + "(<(script|style)", 1))
+    "|(<(script|style)", "|" + FOREIGN_SELF_CLOSING + "(<(script|style)", 1).replace(
+    r">.*?(?:</\3", ">" + CDATA_BODY + r"(?:</\3", 1))
+SCRIPT_ELEMENT_FOREIGN = re.compile(SCRIPT_ELEMENT.pattern.replace(r"(?:>(.*?)(?:</script", "(?:>(" + CDATA_BODY + ")(?:</script", 1))
+assert CDATA_BODY in MARKUP_PARTS_NO_TEXTAREA.pattern and CDATA_BODY in SCRIPT_ELEMENT_FOREIGN.pattern
 assert MARKUP_PARTS_NO_TEXTAREA.groups == MARKUP_PARTS.groups and "textarea" not in MARKUP_PARTS_NO_TEXTAREA.pattern
 assert FOREIGN_SELF_CLOSING in MARKUP_PARTS_NO_TEXTAREA.pattern
 # In HTML (not inside SVG or MathML) more elements hold only text, so no script or handler in them
@@ -2703,11 +2709,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                         script_source(attr.group(1).lower(), next((v for v in attr.groups()[1:] if v is not None), ""))
                 if not (m.group(2) and m.group(3).lower() == "script"):
                     continue
-                script = SCRIPT_ELEMENT.match(m.group(2))
                 # Inside SVG or MathML (and in an .svg file) the parser decodes a script's text:
                 # its character references can spell a call (f&#101;tch), so the decoded text is
-                # read too (Codex on #33, 04ccd92).
+                # read too (Codex on #33, 04ccd92), and CDATA holds end tags (662611f).
                 foreign = (inside[-1] if textarea == "html" else not textarea) and not framework
+                script = (SCRIPT_ELEMENT_FOREIGN if foreign else SCRIPT_ELEMENT).match(m.group(2))
                 attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
                          for a in HTML_ATTR.finditer(script.group(1))]
                 # A script's source that is a data: URL runs the URL's payload, whatever its

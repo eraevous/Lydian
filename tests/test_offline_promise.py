@@ -989,6 +989,23 @@ class OfflinePromise(unittest.TestCase):
         for stale in ("src/i.svg", "src/i.html"):
             (self.repo / stale).unlink(missing_ok=True)
 
+    def test_cdata_holds_end_tags_in_svg_scripts(self):
+        # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
+        # element (and the code after the string) runs on.
+        for rel, source in [("src/i.svg", '<svg xmlns="http://www.w3.org/2000/svg"><script><![CDATA[const s = "</script>"; fetch("/api/leak");]]></script></svg>'),
+                            ("src/i.html", '<svg><script><![CDATA[var s = "</script>"; fetch(u);]]></script></svg>'),
+                            ("src/i.svg", "<svg><style><![CDATA[a{}</style>]]></style><script>fetch(u)</script></svg>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.svg", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # Clean decoy: in HTML, CDATA means nothing in a script, so "</script>" ends it there and
+        # the rest is text.
+        for stale in ("src/i.svg", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/i.html", "<script><![CDATA[ x </script> fetch(u) ]]>\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
