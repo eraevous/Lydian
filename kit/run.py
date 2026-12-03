@@ -939,18 +939,35 @@ def _global_this_fetch(text):
     return False
 
 
+HERITAGE_MEMBER = re.compile(r"(?:\?\.|\.)\s*#?[\w$]+$")
+HERITAGE_CHAIN = re.compile(r"[)\]](?:\s*(?:\?\.|\.)\s*#?[\w$]+)+$")
+
+
+def _heritage_chain(before):
+    """Whether a head ends in a call, index or a member of one (f(), a[0], base().Ctor), which a
+    class heritage may end with."""
+    return before.endswith((")", "]")) or bool(HERITAGE_CHAIN.search(before, max(0, len(before) - 1024)))
+
+
 def _class_heritage(before):
-    """For a head ending in ")": the class head whose extends clause ends with that group or call
-    (class extends (Object), extends base({}), extends mix(A)(B)), and the lowest index read.
-    Arguments may hold any balanced brackets, braces included (Codex on #33, 7d69bf1)."""
+    """For a head ending in a call, group, index or member chain: the class head whose extends
+    clause ends with it (class extends (Object), extends base({}), extends mix(A)(B), extends
+    base().Ctor), and the lowest index read. Arguments may hold any balanced brackets, braces
+    included (Codex on #33, 7d69bf1), and members follow calls (b8fb43a)."""
     # Read back at most 1024 characters: a heritage longer than that isn't recognized, so an
     # unbalanced ")" can't make every "/" read the whole text.
     head, floor = before, max(0, len(before) - 1024)
-    while head.endswith(")"):
-        k = _matching_open(head, len(head) - 1, floor)
-        if k < 0:
-            return None, len(before)
-        head = head[:k].rstrip()
+    while True:
+        if head.endswith((")", "]")):
+            k = _matching_open(head, len(head) - 1, floor)
+            if k < 0:
+                return None, len(before)
+            head = head[:k].rstrip()
+            continue
+        member = HERITAGE_MEMBER.search(head, max(floor, len(head) - 256))
+        if not member or member.start() < floor:
+            break
+        head = head[:member.start()].rstrip()
     # A class head can't reach back past the last ";", "{" or "}" before the heritage group.
     return re.search(r"(?<![\w$.])(class)(?![\w$])(?:\s+[\w$]+)?\s+extends\b[^;{}]*$", head), max(map(head.rfind, ";{}"))
 
@@ -1034,10 +1051,11 @@ def _regex_can_start(code, window=False, ts=False):
                     # A class whose heritage ends in ")" (class extends (Object) {}, extends mix(A)
                     # {}) is still judged as a class below, not as a block after ")" (Codex on #33,
                     # 7f9fac9).
-                    if window and before.endswith(")") and len(before) < 1280:
+                    chain = _heritage_chain(before)
+                    if window and chain and len(before) < 1280:
                         raise _NeedsMore   # the heritage may start before the window
-                    heritage, reached = _class_heritage(before) if before.endswith(")") else (None, len(before))
-                    if window and before.endswith(")") and (heritage.start() if heritage else reached) < 256:
+                    heritage, reached = _class_heritage(before) if chain else (None, len(before))
+                    if window and chain and (heritage.start() if heritage else reached) < 256:
                         raise _NeedsMore   # the class head may start before the window
                     if not heritage and (not before or before.endswith(("=>", ")", ";", "{", "}"))):
                         return True

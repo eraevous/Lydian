@@ -1691,6 +1691,21 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/a.js", source + "\n", "fetch")
         (self.repo / "src/a.js").unlink()
 
+    def test_class_heritage_with_member_chains(self):
+        # Codex on #33 (b8fb43a): a superclass reached through a call and a member (base().Ctor,
+        # mix(A)[0], f()?.B) keeps the head a class head, so a declaration's body is a statement.
+        for source in ["function base(){return {Ctor:Object}} class C extends base().Ctor {} /'/.test('x'); fetch('/api/leak'); /'/.test('x');",
+                       "class D extends mix(A)[0] {} /'/.test(s); fetch(u); /'/.test(s);",
+                       "class E extends f()?.B.C {} /'/.test(s); fetch(u); /'/.test(s);"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoy: a class expression with such a heritage ends an expression, so "/" divides
+        # and the call sits in a string.
+        (self.repo / "src/a.js").unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/a.js", "x = class extends b().C {} /'/; fetch(u); '/ 1;\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_global_this_fetch_in_classic_scripts(self):
         # Codex on #33 (7d69bf1): top-level "this" in a classic script is the global object, so
         # this.fetch(...) is the global fetch, also in a block or an object literal.
