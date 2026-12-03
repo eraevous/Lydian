@@ -1711,6 +1711,24 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.html", "<script>class C extends (class {}) { m() { this.fetch(u); } }</script>\n"), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_global_this_fetch_after_semicolon_free_field(self):
+        # Codex on #33 (a7229af): a line break ends a field whose next line can't continue it, so
+        # the computed key after it runs in the enclosing scope.
+        for source in ["<script>class C { x = y++\n [this.fetch('/api/leak')]() {} }</script>",
+                       "<script>class C { x = y\n static [this.fetch(u)]() {} }</script>",
+                       "<script>class C { x = 'a'\n get [this.fetch(u)]() {} }</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        # Clean decoys: an initializer that continues on the next line keeps the instance this.
+        for source in ["<script>class C { x = y\n  .z(this.fetch(u)) }</script>",
+                       "<script>class C { x = a ||\n  this.fetch(u) }</script>",
+                       "<script>class C { x = await\n  this.fetch(u) }</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_network_names_end_at_identifier_characters(self):
         # Codex on #33 (37d1afb): a combining mark or a joiner continues an identifier, so
         # "a\u0301fetch" and "x\u200dWebSocket" are other names (clean decoys).
@@ -2237,6 +2255,19 @@ class OfflinePromise(unittest.TestCase):
             with self.subTest(body=body):
                 self.flags("src/a.py", "import asyncio as aio\nev = aio.new_event_loop()\nasync def m(self):\n"
                            f"    await {body.replace('asyncio.', 'aio.')}\n", "asyncio loop.")
+
+    def test_python_aliased_loop_getter_fails(self):
+        # Codex on #33, 7a4b61a: a getter imported under another name still returns the loop.
+        for body in ("await current().create_connection(P, 'example.com', 443)",
+                     "ev = current()\n    await ev.create_connection(P, 'example.com', 443)"):
+            with self.subTest(body=body):
+                self.flags("src/a.py", "from asyncio import get_running_loop as current\nasync def m():\n"
+                           f"    {body}\n", "asyncio loop.create_connection")
+
+    def test_python_aliased_non_getter_passes(self):
+        self.assertEqual(self.clean("src/a.py", "import asyncio\nfrom db import get_pool as current\n"
+                                    "async def m():\n    await asyncio.sleep(0)\n"
+                                    "    return current().create_connection('db')\n"), 1)
 
     def test_go_lookup_port_passes(self):
         # Codex on #33, 515de2d: a numeric port is parsed without a resolver.

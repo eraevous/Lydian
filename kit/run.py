@@ -891,6 +891,33 @@ def _matching_open(text, close, floor=0):
 GLOBAL_THIS_FETCH = re.compile(r"(?<![" + JS_ID + r".])this\s*(?:\?\.|\.)\s*fetch(?![" + JS_ID + r"])|[{}]")
 
 
+# A word that can't end a field initializer: the expression continues past a line break after it.
+JS_CONTINUES = {"new", "typeof", "void", "delete", "await", "yield", "in", "instanceof", "of", "return", "throw",
+                "case", "extends"}
+
+
+def _field_ends_at_newline(code, at):
+    """Whether a line break at code[at], inside a class field's initializer, ends the field by
+    automatic semicolon insertion: the next line can't continue the expression, so the next
+    member starts there (x = y++ / [this.fetch(u)]() {}, x = y / static [k]() {}; Codex on #33,
+    a7229af). It answers yes in doubt: a member read too early only makes a computed key of a
+    bracket that is really an index, which can flag but never hide a fetch."""
+    before = code[:at].rstrip()
+    after = code[at:].lstrip()
+    if not before or not after:
+        return False
+    postfix = re.search(r"[" + JS_ID + r")\]]\s*(?:\+\+|--)$", before)
+    if postfix:
+        return True   # y++ can't take a [index], a call or a member after it
+    nxt = re.match(r"#?[" + JS_ID + r"]+", after)
+    if not nxt or not re.search(r"[" + JS_ID + r")\]}\"'`]$", before):
+        return False   # an operator, a bracket or a "." on either side continues the expression
+    prev = re.search(r"[" + JS_ID + r"]+$", before)
+    if prev and prev.group(0) in JS_CONTINUES or nxt.group(0) in ("in", "instanceof"):
+        return False
+    return True
+
+
 class _ClassBody:
     """Reads a class body forward from its "{" and tells whether a position at the body's own
     level sits in a computed member key ([key]), which runs in the enclosing scope, rather than in
@@ -916,6 +943,8 @@ class _ClassBody:
                     self.key = self.init = self.params = False   # a method body or static block ended
             elif not self.depth and c == ";":
                 self.key = self.init = self.params = False
+            elif not self.depth and c in "\n\r\u2028\u2029" and self.init and _field_ends_at_newline(code, self.at):
+                self.key = self.init = self.params = False   # an inserted semicolon ends the field
             elif not self.depth and c == "=" and code[self.at + 1:self.at + 2] not in ("=", ">") and \
                     code[self.at - 1:self.at] not in ("=", "!", "<", ">"):
                 self.init = True
@@ -2375,7 +2404,14 @@ def _offline_python(text):
             return expr.id if isinstance(expr, ast.Name) else expr.attr if isinstance(expr, ast.Attribute) else None
 
         def is_getter(expr):
-            return isinstance(expr, ast.Call) and last_name(expr.func) in OFFLINE_PY_LOOP_GETTERS
+            # Through an import alias too (from asyncio import get_running_loop as current; Codex
+            # on #33, 7a4b61a).
+            if not isinstance(expr, ast.Call):
+                return False
+            name = last_name(expr.func)
+            spelled = {name} | ({b.rsplit(".", 1)[-1] for b in bound.get(name, set())}
+                                if isinstance(expr.func, ast.Name) else set())
+            return bool(spelled & set(OFFLINE_PY_LOOP_GETTERS))
         loops = set()
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None \
