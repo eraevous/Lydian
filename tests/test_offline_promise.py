@@ -1670,6 +1670,19 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.js", "é = 1; if (é) /'/.test(s); fetch(u); /'/;\n", "fetch")
         (self.repo / "src/a.js").unlink()
 
+    def test_identifier_continuation_marks(self):
+        # Codex on #33 (91886f2): a combining mark (U+0301), a connector (U+203F) or a joiner
+        # (U+200D) continues a JavaScript identifier, so "a\u0301if" is not if and "/" divides.
+        for name in ["a\u0301if", "x\u203freturn", "x\u200dwhile"]:
+            source = f"function {name}() {{ return 8; }} {name}() / 2; fetch('/api/leak'); {name}() / 2;"
+            with self.subTest(name=name):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoy: a real if (its condition ending in a mark) before a regex holding the call.
+        (self.repo / "src/a.js").unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/a.js", "if (a\u0301) /fetch(u)/.test(s);\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_unicode_names_in_function_heads_and_jsx(self):
         # Codex on #33 (69599ca): "function é() {}" is a function expression whose body ends an
         # expression, so "/" divides; JSX elements may have Unicode names too (<Été>).

@@ -20,6 +20,7 @@ import json
 import os
 import posixpath
 import re
+import unicodedata
 import urllib.parse
 from pathlib import Path
 import subprocess
@@ -832,17 +833,26 @@ class _Word:
 IDENT_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$")
 
 
+def _ident_part(c):
+    """Whether c continues a JavaScript identifier: a word character, "$", a combining mark (Mn,
+    Mc), a connector (Pc) or a joiner (U+200C, U+200D), which Python's \\w partly leaves out
+    (a\\u0301if is not if; Codex on #33, 91886f2)."""
+    return c == "$" or c in "\u200c\u200d" or bool(re.match(r"\w", c)) or \
+        unicodedata.category(c) in ("Mn", "Mc", "Pc")
+
+
 def _trailing_word(text):
     r"""The identifier [A-Za-z_$][\w$]* that ends text, or None: what re.search(r"[A-Za-z_$][\w$]*$")
     finds, read backwards, so a long run of word characters costs its length once rather than
     once per start position (Codex on #33, 58676c3)."""
     j = len(text)
-    while j and (text[j - 1] == "$" or re.match(r"\w", text[j - 1])):
+    while j and _ident_part(text[j - 1]):
         j -= 1
     k = j
     # The identifier starts at the first character that can start one: only leading digits are
     # skipped, so a Unicode letter stays part of it (éif is not if; Codex on #33, df8047c).
-    while k < len(text) and text[k] not in IDENT_START and (text[k].isdigit() or not re.match(r"\w", text[k])):
+    while k < len(text) and text[k] not in IDENT_START and (text[k].isdigit() or not re.match(r"\w", text[k])
+                                                           or unicodedata.category(text[k]) == "Pc"):
         k += 1
     return _Word(text[k:], k) if k < len(text) else None
 
