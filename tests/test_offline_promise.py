@@ -1561,6 +1561,19 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/c.vue", '<template><div :[key+suffix]="value"></div></template>\n'), 1)
         (self.repo / "src/c.vue").unlink()
 
+    def test_class_expression_with_parenthesized_heritage(self):
+        # Codex on #33 (7f9fac9): "class extends (Object) {}" ends in ")" before its body, but it
+        # is a class: in expression position its body ends an expression, so "/" divides.
+        for source in ["const C = class extends (Object) {} / 2; fetch('/api/leak'); const D = class extends (Object) {} / 2;",
+                       "x = class Y extends mix(A, B) {} / 2; fetch(u); x = class extends f() {} / 2;"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Must-flag kept: a class declaration with such heritage is a statement, so a regex follows.
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.js", "class Z extends (Object) {} /'/.test(s); fetch(u); /'/;\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

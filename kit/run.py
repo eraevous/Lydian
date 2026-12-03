@@ -907,11 +907,17 @@ def _regex_can_start(code, window=False, ts=False):
                     floor = 256 if window else None
                     if before.endswith(")") and _function_expression_head(before, floor):
                         return False   # function () {} / 2: the body ends an expression, so "/" divides (Codex on #29)
-                    if not before or before.endswith(("=>", ")", ";", "{", "}")):
+                    # A class whose heritage ends in ")" (class extends (Object) {}, extends mix(A)
+                    # {}) is still judged as a class below, not as a block after ")" (Codex on #33,
+                    # 7f9fac9).
+                    heritage = before.endswith(")") and re.search(r"(?<![\w$.])(class)(?![\w$])[^{};]*\bextends\b[^{};]*$", before)
+                    if window and before.endswith(")") and (heritage.start() if heritage else max(map(before.rfind, "{};"))) < 256:
+                        raise _NeedsMore   # the class head may start before the window
+                    if not heritage and (not before or before.endswith(("=>", ")", ";", "{", "}"))):
                         return True
                     # A declaration body (class X {}, class X extends Y {}, TS interface/enum/
                     # namespace) is a block too (Codex on #29).
-                    decl = re.search(r"\b(class|interface|enum|namespace|module)\b[^{};=()]*$", before)
+                    decl = heritage or re.search(r"\b(class|interface|enum|namespace|module)\b[^{};=()]*$", before)
                     if window and (decl.start() < 256 if decl else max(map(before.rfind, "{};=()")) < 256):
                         raise _NeedsMore   # the declaration's head may start before the window
                     if decl:
