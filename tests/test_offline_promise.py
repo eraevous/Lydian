@@ -1681,6 +1681,37 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.jsx", "const x = <Été>fetch(url) isn't run</Été>;\n"), 1)
         (self.repo / "src/a.jsx").unlink()
 
+    def test_class_heritage_with_nested_arguments(self):
+        # Codex on #33 (7d69bf1): an object literal (or any balanced brackets) in the superclass
+        # call keeps the head a class head, so the class expression's body ends an expression.
+        for source in ["function base(){return Object} const C = class extends base({}) {} / 2; fetch('/api/leak'); const D = class extends base({}) {} / 2;",
+                       "x = class Y extends mix({a: [1]})(f(() => {})) {} / 2; fetch(u); x = class extends g({}) {} / 2;"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+
+    def test_global_this_fetch_in_classic_scripts(self):
+        # Codex on #33 (7d69bf1): top-level "this" in a classic script is the global object, so
+        # this.fetch(...) is the global fetch, also in a block or an object literal.
+        for source in ["<script>this.fetch('/api/leak');</script>",
+                       "<script>if (ok) { this?.fetch(u); }</script>",
+                       "<script>const o = { r: this.fetch(u) };</script>",
+                       "<script>const g = () => { this.fetch(u); };</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        # Clean decoys: a module's top-level this, and this inside a function, method or class
+        # (an arrow function keeps the enclosing this, so it is must-flag above).
+        for source in ['<script type="module">this.fetch(u);</script>',
+                       "<script>function f(){ return this.fetch(u); }</script>",
+                       "<script>class S { load(){ this.fetch(u); } }</script>",
+                       "<script>const o = { m() { this.fetch(u); } };</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

@@ -854,6 +854,64 @@ class _NeedsMore(Exception):
 CASE_CLAUSE = re.compile(r"(?:^|(?<=[;{}:]))\s*case\b([^;{}]*):$")
 
 
+def _matching_open(text, close, floor=0):
+    """The index of the bracket that opens the one closing at text[close], balancing (), [] and {}
+    backwards no further than floor, or -1."""
+    depth = 0
+    for k in range(close, floor - 1, -1):
+        c = text[k]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            depth -= 1
+            if not depth:
+                return k
+    return -1
+
+
+GLOBAL_THIS_FETCH = re.compile(r"(?<![\w$.])this\s*(?:\?\.|\.)\s*fetch(?![\w$])|[{}]")
+
+
+def _global_this_fetch(text):
+    """Whether a classic script's code reads this.fetch where "this" is the global object: outside
+    every function and class body. A "{" opens a function body after ")" whose "(" follows
+    anything but if, for, while, switch, catch or with (a method or function head), and a class
+    body after a class head. An arrow function's body keeps the enclosing this, and any other "{"
+    is a block or object literal, where this is still the global object."""
+    code, stack = code_only(text, False), []
+    for m in GLOBAL_THIS_FETCH.finditer(code):
+        if m.group(0) == "}":
+            if stack:
+                stack.pop()
+        elif m.group(0) == "{":
+            before = code[max(0, m.start() - 2048):m.start()].rstrip()
+            scoped = not before.endswith("=>") and bool(re.search(r"(?<![\w$.])class(?![\w$])[^;{}]*$", before[-1024:]))
+            if not scoped and not before.endswith("=>") and before.endswith(")"):
+                k = _matching_open(before, len(before) - 1, max(0, len(before) - 1024))
+                word = _trailing_word(before[:k].rstrip()) if k >= 0 else None
+                scoped = not (word and word.group(0) in ("if", "for", "while", "switch", "catch", "with"))
+            stack.append(scoped)
+        elif not any(stack):
+            return True
+    return False
+
+
+def _class_heritage(before):
+    """For a head ending in ")": the class head whose extends clause ends with that group or call
+    (class extends (Object), extends base({}), extends mix(A)(B)), and the lowest index read.
+    Arguments may hold any balanced brackets, braces included (Codex on #33, 7d69bf1)."""
+    # Read back at most 1024 characters: a heritage longer than that isn't recognized, so an
+    # unbalanced ")" can't make every "/" read the whole text.
+    head, floor = before, max(0, len(before) - 1024)
+    while head.endswith(")"):
+        k = _matching_open(head, len(head) - 1, floor)
+        if k < 0:
+            return None, len(before)
+        head = head[:k].rstrip()
+    # A class head can't reach back past the last ";", "{" or "}" before the heritage group.
+    return re.search(r"(?<![\w$.])(class)(?![\w$])(?:\s+[\w$]+)?\s+extends\b[^;{}]*$", head), max(map(head.rfind, ";{}"))
+
+
 def _regex_can_start(code, window=False, ts=False):
     """True when a "/" after `code` begins a JS regex literal rather than a division: after an
     operator, an opening bracket, a comma or semicolon, a keyword, or at the start. With window,
@@ -933,8 +991,10 @@ def _regex_can_start(code, window=False, ts=False):
                     # A class whose heritage ends in ")" (class extends (Object) {}, extends mix(A)
                     # {}) is still judged as a class below, not as a block after ")" (Codex on #33,
                     # 7f9fac9).
-                    heritage = before.endswith(")") and re.search(r"(?<![\w$.])(class)(?![\w$])[^{};]*\bextends\b[^{};]*$", before)
-                    if window and before.endswith(")") and (heritage.start() if heritage else max(map(before.rfind, "{};"))) < 256:
+                    if window and before.endswith(")") and len(before) < 1280:
+                        raise _NeedsMore   # the heritage may start before the window
+                    heritage, reached = _class_heritage(before) if before.endswith(")") else (None, len(before))
+                    if window and before.endswith(")") and (heritage.start() if heritage else reached) < 256:
                         raise _NeedsMore   # the class head may start before the window
                     if not heritage and (not before or before.endswith(("=>", ")", ";", "{", "}"))):
                         return True
@@ -3058,6 +3118,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
                 if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
                     bodies.append((script.group(2), _xml_text(script.group(2))) if foreign else script.group(2))
+                    # In a classic script, top-level "this" is the global object, so this.fetch is
+                    # the global fetch (Codex on #33, 7d69bf1); a module's top-level this is
+                    # undefined, and inside a function or class it is something else.
+                    if not framework and kind.split(";")[0].strip(" \t\n\f\r").lower() != "module" and \
+                            any(_global_this_fetch(b) for b in ([script.group(2), _xml_text(script.group(2))] if foreign else [script.group(2)])):
+                        notes.append("fetch")
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
                 # Only a tag's attributes are handlers: the same text in a text node, in another
