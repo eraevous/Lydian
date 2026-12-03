@@ -2310,8 +2310,10 @@ def _offline_script(text, same_origin, html=False, ts=False):
     literals = None
     approved = set()
     # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
+    # So are global.fetch (Node's alias of globalThis) and chained receivers (window.self.fetch,
+    # top.fetch; Codex on #33, a098f20).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
-    for m in re.finditer(r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+    for m in re.finditer(r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
         if same_origin and m.group(2):
             literals = literals if literals is not None else _literal_values(text)
             values = literals.get(int(m.group(2), 16), set())
@@ -2334,7 +2336,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # (fetch as any)(u), const f = window.fetch (Codex security review on #33, 2367ade). Only a
     # same-origin call approved above passes.
     if any(r.start() not in approved for r in re.finditer(
-            r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch(?![\w$])", code)):
+            r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch(?![\w$])", code)):
         found.append("fetch")
     # An escaped identifier (f\u0065tch) names whatever it spells: fail closed rather than decode
     # (Codex security review on #33, 2367ade). Strings, comments and regexes are already gone.
@@ -2342,7 +2344,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
         found.append("escaped identifier (fails closed)")
     # (fetch)(...) and (globalThis.fetch)(...): grouping leaves a direct call (Codex security review
     # on #33). Always flagged, same_origin_fetch or not.
-    if re.search(r"\(\s*(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*\)\s*(?:\?\.\s*)?\(", code):
+    if re.search(r"\(\s*(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*\)\s*(?:\?\.\s*)?\(", code):
         found.append("fetch")
     for api in OFFLINE_JS_APIS:
         if re.search(r"(?<![\w$])" + api + r"(?![\w$])", code):

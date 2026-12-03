@@ -1446,6 +1446,24 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.js", "if (a) /'/.test(s); fetch(u); /'/;\n", "fetch")
         (self.repo / "src/a.js").unlink()
 
+    def test_node_global_and_chained_global_receivers(self):
+        # Codex on #33 (a098f20): Node's global aliases globalThis, so global.fetch(...) is the
+        # same call; chained global receivers (window.self.fetch, globalThis.global.fetch) too.
+        for rel, source in [("src/a.cjs", "global.fetch('https://example.com/api');"),
+                            ("src/a.js", "global?.fetch(u);"),
+                            ("src/a.js", "window.self.fetch(u);"),
+                            ("src/a.js", "const f = globalThis.global.fetch; f(u);"),
+                            ("src/a.js", "top.fetch(u); parent.fetch(u); frames.fetch(u);")]:
+            with self.subTest(source=source):
+                for stale in ("src/a.cjs", "src/a.js"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/a.cjs", "src/a.js"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Clean decoy: another object's fetch method is not the global one.
+        self.assertEqual(self.clean("src/a.js", "store.fetch(u); cache.global.fetch(u);\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
