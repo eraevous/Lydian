@@ -2668,6 +2668,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # that hides code), and expressions first (a "<style>" or "<!--" in an expression's string
         # can't open an element or comment that hides code; Codex on #33, 974957c). The second
         # reading's bodies are added, so either misreading can only add.
+        notes = []   # data: URL script sources that fail closed
         def read(expr):
             live = _markup_mask(text, rcdata=plain, textarea=textarea, expressions=expr)
             if framework == "vue":
@@ -2686,12 +2687,36 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             # In HTML a script with a src attribute (any value, even none) runs the file, never its
             # body (Codex on #33, 58676c3); the src URL and its handlers are read elsewhere. An SVG
             # script has no src, and Svelte and Vue compile every script block, so those bodies stay.
-            inside = []
-            scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea, expr, inside)
-                       if m.group(2) and m.group(3).lower() == "script"
-                       and not (textarea == "html" and not inside[-1] and any(
-                           a.group(1).lower() == "src" for a in HTML_ATTR.finditer(
-                               SCRIPT_ELEMENT.match(m.group(2)).group(1))))]
+            def script_source(name, value):
+                if name in ("src", "href", "xlink:href"):
+                    payload = _data_url_document(value, None)
+                    if isinstance(payload, str):
+                        bodies.append(payload)
+                    elif payload:
+                        notes.append(payload[0])
+            inside, scripts = [], []
+            for m in _markup_parts(live, textarea, expr, inside):
+                name = m.group(5) and TAG_NAME.match(m.group(5))
+                if name and not name.group(1) and name.group(2).lower() == "script":
+                    # A self-closing SVG <script href="data:..."/> has no body, but its source runs.
+                    for attr in HTML_ATTR.finditer(m.group(5), name.end()):
+                        script_source(attr.group(1).lower(), next((v for v in attr.groups()[1:] if v is not None), ""))
+                if not (m.group(2) and m.group(3).lower() == "script"):
+                    continue
+                script = SCRIPT_ELEMENT.match(m.group(2))
+                # Inside SVG or MathML (and in an .svg file) the parser decodes a script's text:
+                # its character references can spell a call (f&#101;tch), so the decoded text is
+                # read too (Codex on #33, 04ccd92).
+                foreign = (inside[-1] if textarea == "html" else not textarea) and not framework
+                attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
+                         for a in HTML_ATTR.finditer(script.group(1))]
+                # A script's source that is a data: URL runs the URL's payload, whatever its
+                # type (Codex on #33, 04ccd92): src in HTML, href or xlink:href in SVG.
+                for name, value in attrs:
+                    script_source(name, value)
+                if textarea == "html" and not inside[-1] and any(name == "src" for name, _ in attrs):
+                    continue
+                scripts.append((script, foreign))
             if framework:
                 # javascript: URLs, read broadly as the framework handlers are (a ">" inside {...}
                 # would cut a tag short), and before v-pre blanking: a v-pre element's attributes
@@ -2703,13 +2728,13 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
                 # elements were taken above, so a v-pre span can't hide one.
                 live = _blank_spans(live, pre)
-            for script in scripts:
+            for script, foreign in scripts:
                 kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                              if attr.group(1).lower() == "type"), None)
                 kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
                 if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
-                    bodies.append(script.group(2))
+                    bodies.append((script.group(2), _xml_text(script.group(2))) if foreign else script.group(2))
             # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
             # matching "}" (Codex on #33, 781ce81), in Svelte and Vue only: in plain HTML the same
             # text in a script string or a text node is inert, and a real onclick={...} there is an
@@ -2791,7 +2816,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         if framework:
             known = set(bodies)
             bodies += [body for body in read(framework) if body not in known]
-        found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
+        found = list(dict.fromkeys(notes)) + [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:
         found = _offline_script(text, same_origin)
@@ -2849,8 +2874,9 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
 DATA_URL_DOCUMENT_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
 
 
-def _data_url_document(value):
-    """The document a data: URL attribute value holds, when its type is HTML, XML or SVG: the
+def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
+    """The document a data: URL attribute value holds, when its type is in types (HTML, XML or
+    SVG by default; None for any type, as for a script's source, which runs whatever it holds): the
     value is decoded once, tabs and line breaks dropped and edge spaces and controls stripped as
     the URL parser does, then the body base64- or percent-decoded. None for any other value. A body
     that can't be decoded, or decodes past 2 MB, is returned as a one-item tuple naming the
@@ -2860,7 +2886,7 @@ def _data_url_document(value):
     if not head:
         return None
     params = [p.strip(" \t\n\f\r").lower() for p in head.group(1).split(";")]
-    if params[0] not in DATA_URL_DOCUMENT_TYPES:
+    if types is not None and params[0] not in types:
         return None
     body = urllib.parse.unquote_to_bytes(url[head.end():])
     if "base64" in params[1:]:
@@ -2871,6 +2897,16 @@ def _data_url_document(value):
     if len(body) > 2 * 1024 * 1024:
         return ("data: URL document too large to read (fails closed)",)
     return body.decode("utf-8", "replace")
+
+
+def _xml_text(body):
+    """An SVG or MathML script's text as the parser hands it over: character references decoded,
+    CDATA sections kept as written, their markers dropped (Codex on #33, 04ccd92)."""
+    out, pos = [], 0
+    for m in re.finditer(r"(?s)<!\[CDATA\[(.*?)(?:\]\]>|$)", body):
+        out += [_html_unescape(body[pos:m.start()]), m.group(1)]
+        pos = m.end()
+    return "".join(out) + _html_unescape(body[pos:])
 
 
 def _import_map_urls(text, textarea=True):

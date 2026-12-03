@@ -961,6 +961,34 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
         (self.repo / "src/c.vue").unlink()
 
+    def test_svg_script_references_and_data_url_scripts(self):
+        # Codex on #33 (04ccd92): an SVG script's text is decoded by the parser (XML in an .svg
+        # file, foreign content inline), so a character reference can spell the call; CDATA stays
+        # literal. And a script whose source is a data: URL runs the URL's payload.
+        for rel, source, needle in [
+                ("src/i.svg", '<svg xmlns="http://www.w3.org/2000/svg"><script>f&#101;tch(\'/api/leak\')</script></svg>', "fetch"),
+                ("src/i.svg", "<svg><script>var s = &quot;a&quot;; fetch(u)</script></svg>", "fetch"),
+                ("src/i.html", "<svg><script>f&#x65;tch(u)</script></svg>", "fetch"),
+                ("src/i.html", '<script src="data:text/javascript,fetch(\'/api/leak\')"></script>', "fetch"),
+                ("src/i.html", '<script type="module" src="data:text/javascript;base64,ZmV0Y2goJy9hcGkvbGVhaycp"></script>', "fetch"),
+                ("src/i.html", "<script src='data:,f%65tch(u)'></script>", "fetch"),
+                ("src/i.svg", '<svg><script href="data:text/javascript,fetch(u)"/></svg>', "fetch")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.svg", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", needle)
+        # Clean decoys: CDATA text is not decoded, an HTML script body is raw text, and a data:
+        # URL in a non-script attribute is no script.
+        for rel, source in [("src/i.svg", "<svg><script><![CDATA[ var s = 'f&#101;tch'; ]]></script></svg>"),
+                            ("src/i.html", "<script>var s = 'f&#101;tch(u)';</script>"),
+                            ("src/i.html", '<a href="data:text/javascript,fetch(u)">x</a>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.svg", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.svg", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
