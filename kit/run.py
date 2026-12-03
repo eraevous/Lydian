@@ -3150,9 +3150,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             for attr in HTML_ATTR.finditer(tag.group(1)):
                 # A data: URL holding an HTML, XML or SVG document (<iframe src>, <object data>,
                 # <embed src>) is loaded and run like srcdoc (Codex security review on #33,
-                # 58676c3): decoded and read as markup the same way. Any element counts.
+                # 58676c3): decoded and read as markup the same way. Any element counts, but only
+                # in an attribute followed as a URL: in title or data-* it is text (Codex on #33,
+                # 839cda8).
                 value = next((v for v in attr.groups()[1:] if v is not None), None)
-                doc = _data_url_document(value) if value else None
+                doc = _data_url_document(value) if value and attr.group(1).lower() in JS_URL_ATTRS else None
                 if doc is not None:
                     if depth >= 3:
                         found.append("data: URL nested too deeply to read (fails closed)")

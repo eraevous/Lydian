@@ -1519,6 +1519,22 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "#!/usr/bin/env node fetch(u)\nconst a = 1;\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_data_documents_only_in_url_attributes(self):
+        # Codex on #33 (839cda8): a data: URL document loads only from an attribute the browser
+        # follows as a URL; in title or data-* it is text.
+        for source in ['<p title="data:text/html,%3Cscript%3Efetch(url)%3C/script%3E">Example</p>',
+                       "<div data-doc='data:text/html,<script>fetch(u)</script>'>x</div>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        for source in ['<iframe src="data:text/html,%3Cscript%3Efetch(url)%3C/script%3E"></iframe>',
+                       "<object data='data:image/svg+xml,<svg><script>fetch(u)</script></svg>'></object>",
+                       '<embed src="data:text/html,<script>fetch(u)</script>">']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
