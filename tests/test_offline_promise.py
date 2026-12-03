@@ -549,6 +549,45 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/i.html").unlink()
         self.flags("src/c.svelte", '<button disabled={a > b} onclick="fetch(u)">y</button>\n', "fetch")
 
+    def test_inert_script_types_and_textarea(self):
+        # Codex on #33 (dfdafe5): a data block and textarea text never run.
+        for rel, source in [("src/i.html", '<script type="text/plain">fetch(url)</script>'),
+                            ("src/i.html", "<script type='text/x-template'><b onclick=fetch(u)>x</b></script>"),
+                            ("src/i.html", '<script type="application/json">{"a": "fetch(u)"}</script>'),
+                            ("src/i.html", "<textarea><script>fetch(url)</script></textarea>"),
+                            ("src/i.html", '<textarea><button onclick="fetch(u)">x</button></textarea>')]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+        # JavaScript types (any case, with parameters, encoded) and module still run; textarea is
+        # only text in plain HTML, not inside inline SVG or MathML, nor in an .svg file.
+        for rel, source in [("src/i.html", "<script>fetch(u)</script>"),
+                            ("src/i.html", '<script type="module">fetch(u)</script>'),
+                            ("src/i.html", '<script type=" Text/JavaScript; charset=utf-8 ">fetch(u)</script>'),
+                            ("src/i.html", '<script type="text/&#106;avascript">fetch(u)</script>'),
+                            ("src/i.html", '<script type="">fetch(u)</script>'),
+                            ("src/i.html", "<script type=application/ecmascript>fetch(u)</script>"),
+                            ("src/i.html", "<textarea>x</textarea><script>fetch(u)</script>"),
+                            ("src/i.html", "<svg><textarea><script>fetch(u)</script></textarea></svg>"),
+                            ("src/i.svg", "<svg><textarea><script>fetch(u)</script></textarea></svg>"),
+                            ("src/c.svelte", '<script type="text/plain">fetch(u)</script>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/i.svg", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+
+    def test_unclosed_markup_stays_linear(self):
+        # A file of unclosed opening tags is read in linear time (each "<script type=" was
+        # rescanned to the end of the file before).
+        import time
+        for evil in ["<script type=" * 20000, '<script a="' * 20000, "<textarea" * 20000, "<style x=" * 20000]:
+            for framework in (None, "vue", "svelte"):
+                with self.subTest(evil=evil[:12], framework=framework):
+                    start = time.monotonic()
+                    kit._offline_web(evil, False, True, framework)
+                    self.assertLess(time.monotonic() - start, 2.0)
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.

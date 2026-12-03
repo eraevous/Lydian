@@ -2177,7 +2177,13 @@ def _jsx_view(text):
 
 
 MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3\s*>|$))"
+                          r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea\s*>|$))"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
+SCRIPT_ELEMENT = re.compile(r"(?is)<script\b((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script\s*>|$)|$)")
+JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
+            "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
+            "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
+            "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript"}
 
 
 HTML_TAG = re.compile(r"<[A-Za-z][^\s/>\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
@@ -2186,17 +2192,19 @@ HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 
 
-def _markup_mask(text, scripts=False, tags=False, bodies=False):
+def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False):
     """The markup with HTML comments blanked (line breaks kept), read left to right so a "<!--"
     inside a <script> or <style> element or a quoted attribute value opens nothing: those are
     consumed whole first (Codex on #33, f79c0d8). With scripts, <script> and <style> elements are
     blanked too; with tags, every tag (so only text nodes are left); with bodies, only the contents
-    of <script> and <style> elements, so their opening tags' attributes stay readable."""
+    of <script> and <style> elements, so their opening tags' attributes stay readable; with rcdata,
+    the contents of <textarea> (text only, in plain HTML; Codex on #33, dfdafe5). Unless rcdata is
+    set, a <textarea> element is kept whole as it is."""
     def blank(m):
-        if bodies and m.group(2) and not scripts:
-            head = re.match(r"(?is)<(?:script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
+        if (bodies and m.group(2) and not scripts) or (rcdata and m.group(4)):
+            head = re.match(r"(?is)<(?:script|style|textarea)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
             return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):])
-        keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(4))
+        keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
         return m.group(0) if keep else re.sub(r"[^\n]", " ", m.group(0))
     return MARKUP_PARTS.sub(blank, text)
 
@@ -2207,10 +2215,25 @@ def _offline_web(text, same_origin, markup, framework=None):
     if markup:
         # A handler or script inside an HTML comment never runs (Codex on #33, f79c0d8); absolute
         # URLs below are still read from the raw text, comments included.
-        live = _markup_mask(text)
+        # <textarea> holds text only in plain HTML: in inline SVG or MathML, and in an .svg file,
+        # it is an ordinary element whose children parse (and a <script> there runs).
+        plain = framework is None and not re.search(r"(?i)<(?:svg|math)\b|^\s*<\?xml", text)
+        live = _markup_mask(text, rcdata=plain)
         # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
         # (<script data-note=">">; Codex on #33, 781ce81).
-        bodies = re.findall(r"(?is)<script\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>(.*?)(?:</script\s*>|$)", live)
+        # In HTML and SVG, a <script> whose type isn't JavaScript or "module" is a data block and never runs
+        # (type="text/plain", "text/x-template"; Codex on #33, dfdafe5). The type is decoded, its
+        # parameters dropped and its case folded, as the browser does; no type, or an empty one, is JS.
+        bodies = []
+        # The opening tag's attributes are read atomically and an unclosed tag runs to the end,
+        # so a file of unclosed "<script type=" stays linear (each one rescanned to the end before).
+        for script in SCRIPT_ELEMENT.finditer(live):
+            kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
+                         if attr.group(1).lower() == "type"), None)
+            kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
+            # Svelte and Vue compile every <script> block in a component, whatever its type.
+            if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
+                bodies.append(script.group(2))
         # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
         # matching "}" (Codex on #33, 781ce81).
         for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live):
@@ -2230,7 +2253,7 @@ def _offline_web(text, same_origin, markup, framework=None):
             # short there and hide the handlers after it.
             # Script and style contents are raw text, not markup: a tag spelled inside a string
             # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
-            for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
+            for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain)):
                 for attr in HTML_ATTR.finditer(tag.group(1)):
                     if HANDLER_NAME.match(attr.group(1)):
                         bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
