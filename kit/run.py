@@ -992,6 +992,13 @@ def _regex_can_start(code, window=False, ts=False):
                     word = _trailing_word(before)
                     if window and word and word.start() < 256:
                         raise _NeedsMore
+                    # A line break after return, yield, break or continue ends that statement by
+                    # ASI, so the "{" after it opens a block (return\n{} /re/; Codex on #33,
+                    # c0b3bba). Not after "." or "#", where the word is a name.
+                    if word and word.group(0) in ("return", "yield", "break", "continue") and \
+                            JS_LINE_END.search(stripped, word.start() + len(word.group(0)), k) and \
+                            not (word.start() and before[:word.start()].rstrip()[-1:] in (".", "#")):
+                        return True
                     # An optional-binding catch {} is a block too (00994de).
                     return bool(word) and word.group(0) in ("else", "try", "finally", "do", "catch")
         if window:

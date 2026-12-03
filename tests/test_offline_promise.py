@@ -1644,6 +1644,19 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/i.html", source + "\n", "fetch")
         (self.repo / "src/i.html").unlink()
 
+    def test_block_after_asi_terminated_return(self):
+        # Codex on #33 (c0b3bba): a line break after return ends it, so "{}" on the next line is a
+        # block and the "/" after it starts a regex.
+        for source in ['function run(){ return\n {} /\'/.test("x"); } fetch("/api/leak"); /\'/.test("x"); run();',
+                       "function* g(){ yield\n{} /'/; } fetch(u); /'/;"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoy: an object returned on the same line divides.
+        (self.repo / "src/a.js").unlink()
+        self.assertEqual(self.clean("src/a.js", "function f(){ return {} / 2 / 1; }\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
