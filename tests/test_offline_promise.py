@@ -1230,6 +1230,27 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/a.ts", source + "\n"), 1)
         (self.repo / "src/a.ts").unlink()
 
+    def test_regex_after_typed_function_body(self):
+        # Codex on #33 (377f423): a TypeScript return annotation sits between ")" and the body's
+        # "{", so the body is still a statement block and a "/" after it starts a regex.
+        for rel, source in [("src/a.ts", "function f(): number { return 1; } /'/.test('x'); fetch('/api/leak'); /'/.test('x');"),
+                            ("src/a.ts", "function g(a: string): Promise<void> { } /'/; fetch(u); /'/;"),
+                            ("src/a.tsx", "class C { m(): string { return ''; } } function h(): void {} /'/; fetch(u); /'/;")]:
+            with self.subTest(source=source):
+                for stale in ("src/a.ts", "src/a.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/a.ts", "src/a.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Clean decoys: a typed function expression's body ends an expression, so "/" divides,
+        # and a typed declaration followed by an ordinary statement invents nothing.
+        for source in ["const v = function (): number { return 1; } / 2 / 1;",
+                       "function f(): number { return 1; } /a/.test('x');"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.ts").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.ts", source + "\n"), 1)
+        (self.repo / "src/a.ts").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

@@ -849,7 +849,7 @@ class _NeedsMore(Exception):
     """A bracket match ran past (or too close to) the start of the window: retry on all of it."""
 
 
-def _regex_can_start(code, window=False, nonnull=False):
+def _regex_can_start(code, window=False, ts=False):
     """True when a "/" after `code` begins a JS regex literal rather than a division: after an
     operator, an opening bracket, a comma or semicolon, a keyword, or at the start. With window,
     `code` is only the end of the scanned code; a match that needs more raises _NeedsMore."""
@@ -862,7 +862,7 @@ def _regex_can_start(code, window=False, nonnull=False):
         return True
     if stripped.endswith(("++", "--")) and re.search(r"[\w$)\]]\s*(?:\+\+|--)$", stripped):
         return False   # postfix x++ / 2 is division (Codex on #29)
-    if nonnull and stripped[-1] == "!":
+    if ts and stripped[-1] == "!":
         # The TypeScript reading: "n!" after an operand is a non-null assertion, so "/" divides
         # (n! / 2; Codex on #33, 05f0719). Not after a keyword (return !/x/.test(s)).
         head = stripped.rstrip("!").rstrip()
@@ -889,6 +889,18 @@ def _regex_can_start(code, window=False, nonnull=False):
                     before = stripped[:k].rstrip()
                     if window and len(before) < 256:
                         raise _NeedsMore   # the code before the block may start before the window
+                    if ts:
+                        # The TypeScript reading: a return annotation between ")" and the body
+                        # (function f(): T {}) is dropped, so the body is judged as after ")"
+                        # (Codex on #33, 377f423).
+                        cut = max(before.rfind(c) for c in "{};") + 1
+                        if window and cut < 256:
+                            raise _NeedsMore   # the annotation may start before the window
+                        note = re.compile(r"\)\s*:").search(before, cut)
+                        if note:
+                            if window and note.start() < 256:
+                                raise _NeedsMore
+                            before = before[:note.start() + 1]
                     floor = 256 if window else None
                     if before.endswith(")") and _function_expression_head(before, floor):
                         return False   # function () {} / 2: the body ends an expression, so "/" divides (Codex on #29)
@@ -994,7 +1006,7 @@ def _regex_can_start(code, window=False, nonnull=False):
 JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
 
 
-def _scan_code(text, i, python, nested, html=False, nonnull=False):
+def _scan_code(text, i, python, nested, html=False, ts=False):
     """Scan from i, keeping code and dropping comments and string contents. Code inside a JS
     template's ${...} or a Python f-string's {...} runs, so it is scanned as code (Codex on #29).
     With nested set, stop at the "}" that closes the interpolation. Returns (code, next index)."""
@@ -1011,7 +1023,7 @@ def _scan_code(text, i, python, nested, html=False, nonnull=False):
     def regex_can_start():
         code = scanned()
         if len(code) <= 2048:
-            return _regex_can_start(code, nonnull=nonnull)
+            return _regex_can_start(code, ts=ts)
         # The window ends at the last token, not in the whitespace after it: trailing whitespace is
         # measured on tails that double in size, so a long run of it costs its own length, not the
         # whole text's (Codex on #33, 58676c3).
@@ -1025,10 +1037,10 @@ def _scan_code(text, i, python, nested, html=False, nonnull=False):
         size = 2048
         while end > size:
             try:
-                return _regex_can_start(code[end - size:end], window=True, nonnull=nonnull)
+                return _regex_can_start(code[end - size:end], window=True, ts=ts)
             except _NeedsMore:
                 size *= 4
-        return _regex_can_start(code[:end], nonnull=nonnull)
+        return _regex_can_start(code[:end], ts=ts)
     while i < n:
         c = text[i]
         if nested and python and spec:
@@ -1038,7 +1050,7 @@ def _scan_code(text, i, python, nested, html=False, nonnull=False):
             if c == "}":
                 return "".join(out), i + 1
             if c == "{":
-                code, i = _scan_code(text, i + 1, python, True, html, nonnull)
+                code, i = _scan_code(text, i + 1, python, True, html, ts)
                 out.append(" " + code + " ")
                 continue
             i += 1
@@ -1125,12 +1137,12 @@ def _scan_code(text, i, python, nested, html=False, nonnull=False):
                 elif text[j] == "\\":
                     j += 2
                 elif interpolated and not python and text.startswith("${", j):
-                    code, j = _scan_code(text, j + 2, python, True, html, nonnull)
+                    code, j = _scan_code(text, j + 2, python, True, html, ts)
                     out.append(" " + code + " ")
                 elif interpolated and python and text.startswith("{{", j):
                     j += 2
                 elif interpolated and python and text[j] == "{":
-                    code, j = _scan_code(text, j + 1, python, True, html, nonnull)
+                    code, j = _scan_code(text, j + 1, python, True, html, ts)
                     out.append(" " + code + " ")
                 else:
                     j += 1
@@ -1153,12 +1165,12 @@ def _scan_code(text, i, python, nested, html=False, nonnull=False):
     return "".join(out), i
 
 
-def code_only(text, python, html=False, nonnull=False):
+def code_only(text, python, html=False, ts=False):
     """The text with comments removed and string literals emptied (interpolated code kept), by a
     small scanner: a regex can't tell a string holding "/*" from a comment (Codex on #29), so
     neither comments nor strings can hide or forge an assertion or a focus marker. Not a full lexer:
     a JS regex literal holding a quote can still confuse it."""
-    return _scan_code(text, 0, python, False, html, nonnull)[0]
+    return _scan_code(text, 0, python, False, html, ts)[0]
 
 
 def tampering_counts(path, text):
@@ -2264,8 +2276,8 @@ def _replaces_value(code, i):
     return True
 
 
-def _offline_script(text, same_origin, html=False, nonnull=False):
-    code = code_only(text, False, html, nonnull)
+def _offline_script(text, same_origin, html=False, ts=False):
+    code = code_only(text, False, html, ts)
     found = []
     literals = None
     approved = set()
@@ -2311,11 +2323,12 @@ def _offline_script(text, same_origin, html=False, nonnull=False):
     # reading is added when the text holds either, so neither can hide a call (Codex on #33,
     # 861830e).
     if not html and ("<!--" in text or "-->" in text):
-        found += _offline_script(text, same_origin, True, nonnull)
+        found += _offline_script(text, same_origin, True, ts)
     # TypeScript's postfix "!" (n! / 2) makes the "/" after it a division, where JS would read a
-    # prefix "!" and a regex: when a "!" is followed by "/", the TypeScript reading is added, so
-    # neither can hide a call (Codex on #33, 05f0719).
-    if not nonnull and re.search(r"!\s*/", text):
+    # prefix "!" and a regex, and a return annotation (function f(): T {} /x/) leaves a body a
+    # block: when either may occur, the TypeScript reading is added, so neither can hide a call
+    # (Codex on #33, 05f0719 and 377f423).
+    if not ts and re.search(r"!\s*/|\)\s*:", text):
         found += _offline_script(text, same_origin, html, True)
     return list(dict.fromkeys(found))
 
