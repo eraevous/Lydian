@@ -779,10 +779,14 @@ REGEX_KEYWORDS = ("return", "typeof", "instanceof", "in", "of", "new", "delete",
                   "case", "do", "else", "yield", "await")
 
 
-def _function_expression_head(before):
+def _function_expression_head(before, floor=None):
     """True when `before` ends with the head of a function expression (`= function name(...)`,
     `(async function* (...)`): a `function` keyword whose parameter list closes `before`, in a
-    place where an expression is expected, not at the start of a statement."""
+    place where an expression is expected, not at the start of a statement. With floor, `before`
+    is cut from a window: anything read below floor raises _NeedsMore."""
+    def need(at):
+        if floor is not None and at < floor:
+            raise _NeedsMore
     depth = 0
     for k in range(len(before) - 1, -1, -1):
         if before[k] == ")":
@@ -790,15 +794,50 @@ def _function_expression_head(before):
         elif before[k] == "(":
             depth -= 1
             if depth == 0:
+                need(k)
                 head = re.search(r"(?:\basync\s+)?\bfunction\b\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*$", before[:k])
                 if not head:
+                    need(len(before[:k].rstrip()) - 40)   # "async function* name" may start earlier
                     return False
+                need(head.start())
                 lead = before[:head.start()].rstrip()
+                need(len(lead) - 1)
                 if not lead or lead.endswith((";", "{", "}", ")")):
                     return False   # a declaration: function f() {} starts and ends a statement
-                word = re.search(r"[A-Za-z_$][\w$]*$", lead)
+                word = _trailing_word(lead)
+                if word:
+                    need(word.start())
                 return not word or word.group(0) in REGEX_KEYWORDS   # return function () {}, x = function...
+    need(-1)
     return False
+
+
+class _Word:
+    """A trailing identifier found by _trailing_word: .start(), .group(0)."""
+    def __init__(self, text, start):
+        self.text, self._start = text, start
+
+    def start(self):
+        return self._start
+
+    def group(self, n=0):
+        return self.text
+
+
+IDENT_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$")
+
+
+def _trailing_word(text):
+    r"""The identifier [A-Za-z_$][\w$]* that ends text, or None: what re.search(r"[A-Za-z_$][\w$]*$")
+    finds, read backwards, so a long run of word characters costs its length once rather than
+    once per start position (Codex on #33, 58676c3)."""
+    j = len(text)
+    while j and (text[j - 1] == "$" or re.match(r"\w", text[j - 1])):
+        j -= 1
+    k = j
+    while k < len(text) and text[k] not in IDENT_START:
+        k += 1
+    return _Word(text[k:], k) if k < len(text) else None
 
 
 class _NeedsMore(Exception):
@@ -810,6 +849,10 @@ def _regex_can_start(code, window=False):
     operator, an opening bracket, a comma or semicolon, a keyword, or at the start. With window,
     `code` is only the end of the scanned code; a match that needs more raises _NeedsMore."""
     stripped = code.rstrip()
+    if window and len(stripped) < 256:
+        # The token before the "/" may start before the window (or the window may be all
+        # whitespace): read the whole text (Codex on #33, 58676c3).
+        raise _NeedsMore
     if not stripped:
         return True
     if stripped.endswith(("++", "--")) and re.search(r"[\w$)\]]\s*(?:\+\+|--)$", stripped):
@@ -829,25 +872,34 @@ def _regex_can_start(code, window=False):
                     if window and k < 256:
                         raise _NeedsMore
                     before = stripped[:k].rstrip()
-                    if before.endswith(")") and _function_expression_head(before):
+                    if window and len(before) < 256:
+                        raise _NeedsMore   # the code before the block may start before the window
+                    floor = 256 if window else None
+                    if before.endswith(")") and _function_expression_head(before, floor):
                         return False   # function () {} / 2: the body ends an expression, so "/" divides (Codex on #29)
                     if not before or before.endswith(("=>", ")", ";", "{", "}")):
                         return True
                     # A declaration body (class X {}, class X extends Y {}, TS interface/enum/
                     # namespace) is a block too (Codex on #29).
                     decl = re.search(r"\b(class|interface|enum|namespace|module)\b[^{};=()]*$", before)
+                    if window and (decl.start() < 256 if decl else max(map(before.rfind, "{};=()")) < 256):
+                        raise _NeedsMore   # the declaration's head may start before the window
                     if decl:
                         # A class in expression position (= class {}, (class {}), return class {})
                         # ends an expression, so "/" divides; a class declaration is a statement
                         # (Codex on #29).
                         lead = before[:decl.start()].rstrip()
-                        word = re.search(r"[A-Za-z_$][\w$]*$", lead)
+                        word = _trailing_word(lead)
+                        if window and (len(lead) < 256 or (word and word.start() < 256)):
+                            raise _NeedsMore
                         if decl.group(1) == "class" and lead and (
                                 lead[-1] in "=(,:?[!&|+-*%<>~^" or (word and lead.endswith(word.group(0)) and word.group(0) in REGEX_KEYWORDS
                                                                    and word.group(0) not in ("do", "else"))):
                             return False
                         return True
-                    word = re.search(r"[A-Za-z_$][\w$]*$", before)
+                    word = _trailing_word(before)
+                    if window and word and word.start() < 256:
+                        raise _NeedsMore
                     return bool(word) and word.group(0) in ("else", "try", "finally", "do")
         if window:
             raise _NeedsMore
@@ -865,14 +917,24 @@ def _regex_can_start(code, window=False):
                 if depth == 0:
                     if window and k < 256:
                         raise _NeedsMore
-                    before = re.search(r"[A-Za-z_$][\w$]*$", stripped[:k].rstrip())
+                    head = stripped[:k].rstrip()
+                    before = _trailing_word(head)
+                    if window and (len(head) < 256 or (before and before.start() < 256)):
+                        raise _NeedsMore
                     return bool(before) and before.group(0) in ("if", "while", "for", "with")
         if window:
             raise _NeedsMore
         return False
-    word = re.search(r"(\.\s*)?([A-Za-z_$][\w$]*)$", stripped)
+    word = _trailing_word(stripped)
+    if window and word and word.start() < 256:
+        raise _NeedsMore   # the word may continue before the window
+    if not word:
+        return False
     # After a dot the word is a property name (obj.return / 2), not a keyword (Codex on #29).
-    return bool(word) and not word.group(1) and word.group(2) in REGEX_KEYWORDS
+    j = word.start()
+    while j and stripped[j - 1].isspace():
+        j -= 1
+    return not (j and stripped[j - 1] == ".") and word.group(0) in REGEX_KEYWORDS
 
 
 JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
@@ -896,10 +958,23 @@ def _scan_code(text, i, python, nested):
         code = scanned()
         if len(code) <= 2048:
             return _regex_can_start(code)
-        try:
-            return _regex_can_start(code[-2048:], window=True)
-        except _NeedsMore:
-            return _regex_can_start(code)
+        # The window ends at the last token, not in the whitespace after it: trailing whitespace is
+        # measured on tails that double in size, so a long run of it costs its own length, not the
+        # whole text's (Codex on #33, 58676c3).
+        size = 2048
+        while size < len(code) and not code[-size:].strip():
+            size *= 2
+        tail = code[-size:]
+        end = len(code) - (len(tail) - len(tail.rstrip()))
+        # A window too short to decide widens fourfold, so the context read is at most a few
+        # times what the decision needs, never the whole text at every "/".
+        size = 2048
+        while end > size:
+            try:
+                return _regex_can_start(code[end - size:end], window=True)
+            except _NeedsMore:
+                size *= 4
+        return _regex_can_start(code[:end])
     while i < n:
         c = text[i]
         if nested and python and spec:
@@ -2400,7 +2475,7 @@ def _self_closing(tag):
     return bool(re.search(r"(?:^<[A-Za-z][^\s/>\"']*|[\s\"'])/>$", tag))
 
 
-def _markup_parts(text, textarea, expressions=None):
+def _markup_parts(text, textarea, expressions=None, foreign_out=None):
     """MARKUP_PARTS matches over text. textarea=True or False: <textarea> is raw text everywhere or
     nowhere. textarea="html": it is raw text except inside an open <svg> or <math> element, where it
     is an ordinary element whose children parse (Codex on #33, 70754a9: an SVG elsewhere in the page
@@ -2418,6 +2493,8 @@ def _markup_parts(text, textarea, expressions=None):
         return
     pos, foreign, count = 0, [], {"svg": 0, "math": 0}   # count keeps "is one open" O(1)
     while (m := (MARKUP_PARTS_NO_TEXTAREA if foreign else MARKUP_PARTS_HTML).search(text, pos)):
+        if foreign_out is not None:
+            foreign_out.append(bool(foreign))   # whether this part sits inside SVG or MathML
         yield m
         pos = m.end()
         name = m.group(5) and TAG_NAME.match(m.group(5))
@@ -2575,8 +2652,15 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             # so a file of unclosed "<script type=" stays linear (each one rescanned to the end before).
             # Scripts are found by walking markup tokens, so "<script" inside another tag's quoted
             # value is skipped with that tag (<div title="<script>...">; Codex on #33, 59fd21c).
-            scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea, expr)
-                       if m.group(2) and m.group(3).lower() == "script"]
+            # In HTML a script with a src attribute (any value, even none) runs the file, never its
+            # body (Codex on #33, 58676c3); the src URL and its handlers are read elsewhere. An SVG
+            # script has no src, and Svelte and Vue compile every script block, so those bodies stay.
+            inside = []
+            scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea, expr, inside)
+                       if m.group(2) and m.group(3).lower() == "script"
+                       and not (textarea == "html" and not inside[-1] and any(
+                           a.group(1).lower() == "src" for a in HTML_ATTR.finditer(
+                               SCRIPT_ELEMENT.match(m.group(2)).group(1))))]
             if framework:
                 # javascript: URLs, read broadly as the framework handlers are (a ">" inside {...}
                 # would cut a tag short), and before v-pre blanking: a v-pre element's attributes

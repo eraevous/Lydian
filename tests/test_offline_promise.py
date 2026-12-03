@@ -787,6 +787,47 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/i.html").unlink(missing_ok=True)
                 self.flags("src/i.html", source + "\n", "fetch")
 
+    def test_window_without_a_token_reads_the_whole_text(self):
+        # Codex on #33 (58676c3): with over 2 KB of whitespace before a "/", the window held no
+        # token, so the division read as a regex hiding the fetch after it.
+        for gap in (" " * 2050, "\n" * 3000, " " * 1900):
+            with self.subTest(gap=len(gap)):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", "let n = 8" + gap + '/ 2; fetch("/api/leak"); n / 2;\n', "fetch")
+        # The code before a block's "{" may lie before the window too: an object literal after
+        # "=" ends an expression, so the "/" after it divides.
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.js", "let n = 8, o =" + "\n" * 2100 + '{} / 2; fetch("/api/leak"); n / 2;\n', "fetch")
+        # An identifier that starts before the window is read whole: "xreturn" is no keyword.
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.js", "let x" + "y" * 2100 + "return = 8;\nlet n = x" + "y" * 2100
+                   + 'return / 2; fetch("/api/leak"); n / 2;\n', "fetch")
+        # Clean decoy: a real regex after whitespace still hides nothing it shouldn't.
+        (self.repo / "src/a.js").unlink()
+        self.assertEqual(self.clean("src/a.js", "let r =" + " " * 2100 + "/fetch\\(/;\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
+    def test_inline_body_of_a_src_script(self):
+        # Codex on #33 (58676c3): an HTML script with a src attribute runs the file, not its body.
+        for source in ['<script src="/local.js">fetch(url)</script>',
+                       "<script SRC=/local.js type=module>fetch(url)</script>",
+                       '<script src>fetch(url)</script>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        # Must-flag: an SVG script has no src (its body runs), data-src is no src, the source URL
+        # and handlers are still read, and Svelte and Vue compile every script block.
+        for rel, source, needle in [("src/i.html", '<svg><script src="/x.js">fetch(u)</script></svg>', "fetch"),
+                                    ("src/i.html", '<script data-src="/x.js">fetch(u)</script>', "fetch"),
+                                    ("src/i.html", '<script src="https://cdn.example.com/x.js"></script>',
+                                     "absolute-url cdn.example.com"),
+                                    ("src/i.html", '<script src="/x.js" onload="fetch(u)"></script>', "fetch"),
+                                    ("src/c.svelte", '<script src="/x.js">fetch(u)</script>', "fetch")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", needle)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
