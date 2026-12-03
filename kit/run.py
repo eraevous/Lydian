@@ -2186,12 +2186,16 @@ HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 
 
-def _markup_mask(text, scripts=False, tags=False):
+def _markup_mask(text, scripts=False, tags=False, bodies=False):
     """The markup with HTML comments blanked (line breaks kept), read left to right so a "<!--"
     inside a <script> or <style> element or a quoted attribute value opens nothing: those are
     consumed whole first (Codex on #33, f79c0d8). With scripts, <script> and <style> elements are
-    blanked too; with tags, every tag (so only text nodes are left)."""
+    blanked too; with tags, every tag (so only text nodes are left); with bodies, only the contents
+    of <script> and <style> elements, so their opening tags' attributes stay readable."""
     def blank(m):
+        if bodies and m.group(2) and not scripts:
+            head = re.match(r"(?is)<(?:script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
+            return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):])
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(4))
         return m.group(0) if keep else re.sub(r"[^\n]", " ", m.group(0))
     return MARKUP_PARTS.sub(blank, text)
@@ -2224,7 +2228,9 @@ def _offline_web(text, same_origin, markup, framework=None):
             # inert (Codex on #33, 8af81e0). A tag ends where the browser ends it, at a ">" outside
             # quotes. Svelte and Vue keep the broad search above: a ">" inside {...} would cut a tag
             # short there and hide the handlers after it.
-            for tag in HTML_TAG.finditer(live):
+            # Script and style contents are raw text, not markup: a tag spelled inside a string
+            # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
+            for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
                 for attr in HTML_ATTR.finditer(tag.group(1)):
                     if HANDLER_NAME.match(attr.group(1)):
                         bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))

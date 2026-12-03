@@ -532,12 +532,17 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/c.vue").unlink()
         # A handler is an attribute of a real tag: handler-like text in another attribute's value
         # or in a text node is inert in HTML; a live one after them is still found.
-        for source in ['<div title="onclick=\'fetch(url)\'">Example</div>', '<p>Example: onclick="fetch(url)"</p>']:
+        for source in ['<div title="onclick=\'fetch(url)\'">Example</div>', '<p>Example: onclick="fetch(url)"</p>',
+                       # Codex on #33 (037662d): markup inside a script string isn't a tag.
+                       "<script>const example = \"<button onclick='fetch(url)'>\";</script>",
+                       "<style>a::after{content:\"<b onclick='fetch(u)'>\"}</style>"]:
             with self.subTest(source=source):
                 (self.repo / "src/i.html").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
         for source in ['<div title="x" onclick="fetch(u)">y</div>', "<p>text</p><button\nonclick=fetch(u)>y</button>",
-                       '<div title="a>b" onclick="fetch(u)">y</div>']:
+                       '<div title="a>b" onclick="fetch(u)">y</div>',
+                       "<script>let a = 1;</script><button onclick=fetch(u)>y</button>",
+                       '<script onload="fetch(u)" src="a.js"></script>']:
             with self.subTest(source=source):
                 (self.repo / "src/i.html").unlink(missing_ok=True)
                 self.flags("src/i.html", source + "\n", "fetch")
