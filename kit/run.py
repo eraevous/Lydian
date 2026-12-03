@@ -800,7 +800,7 @@ def _function_expression_head(before, floor=None):
             depth -= 1
             if depth == 0:
                 need(k)
-                head = re.search(r"(?:\basync\s+)?\bfunction\b\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*$", before[:k])
+                head = re.search(r"(?:\basync\s+)?\bfunction\b\s*\*?\s*(?:(?:[^\W\d]|\$)[\w$]*)?\s*$", before[:k])
                 if not head:
                     need(len(before[:k].rstrip()) - 40)   # "async function* name" may start earlier
                     return False
@@ -2476,7 +2476,7 @@ def _slash_before_element(text):
     mask = _js_lexical_mask(text)
     previous = _previous_significant(text, mask)
     return any(previous[m.start()] >= 0 and text[previous[m.start()]] == "/"
-               for m in re.finditer(r"<(?=[A-Za-z_$>])", text))
+               for m in re.finditer(r"<(?=(?:[^\W\d]|[$>]))", text))
 
 
 def _previous_significant(text, mask):
@@ -2512,7 +2512,7 @@ def _jsx_view(text, lexical=False, generic_extends=True, slash=False):
         if budget < 0:
             raise ValueError("JSX nested too deeply to read")
         i = lo
-        for start in re.compile(r"<(?=[A-Za-z_$>])").finditer(text, lo, hi):
+        for start in re.compile(r"<(?=(?:[^\W\d]|[$>]))").finditer(text, lo, hi):
             j = start.start()
             if j < i or (outside is not None and outside[j]) or not _jsx_can_start(text, mask, previous, j, slash):
                 continue          # inside an element already read, not code, or not an expression start
@@ -2522,7 +2522,7 @@ def _jsx_view(text, lexical=False, generic_extends=True, slash=False):
                     if text.startswith("<>", j):
                         j, depth, mode = j + 2, depth + 1, "children"
                         continue
-                    name = re.compile(r"<[A-Za-z_$][\w.$:-]*").match(text, j)
+                    name = re.compile(r"<(?:[^\W\d]|\$)[\w.$:-]*").match(text, j)
                     if not name or (not depth and _type_parameters(text, name, generic_extends)):
                         break
                     j, mode = name.end(), "attrs"
@@ -2563,7 +2563,7 @@ def _jsx_view(text, lexical=False, generic_extends=True, slash=False):
                         depth -= 1
                         if not depth:
                             break
-                    elif c == "<" and re.match(r"<[A-Za-z_$>]", text[j:j + 2]):
+                    elif c == "<" and re.match(r"<(?:[^\W\d]|[$>])", text[j:j + 2]):
                         mode = "tag"
                     else:
                         if c != "\n":
@@ -2584,7 +2584,7 @@ def _type_parameters(text, name, generic_extends=True):
         return True
     if name.group(0) != "<const" or i == name.end():
         return False
-    param = re.compile(r"[A-Za-z_$][\w$]*").match(text, i)
+    param = re.compile(r"(?:[^\W\d]|\$)[\w$]*").match(text, i)
     if not param:
         return False
     i = _skip_trivia(text, param.end())
@@ -3177,7 +3177,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             # "<panel extends>" is JSX with a prop named extends, while "<T extends U>(x) =>" is a
             # generic arrow; TypeScript tries the one and falls back to the other. Both are read:
             # the readings below take extends as a prop (Codex security review on #33, 5d8f9ee).
-            if re.search(r"<\s*[A-Za-z_$][\w$]*\s+extends\b", text):
+            if re.search(r"<\s*(?:[^\W\d]|\$)[\w$]*\s+extends\b", text):
                 views += [_jsx_view(text, generic_extends=False), _jsx_view(text, lexical=True, generic_extends=False)]
             if _slash_before_element(text):
                 views += [_jsx_view(text, slash=True), _jsx_view(text, lexical=True, slash=True)]

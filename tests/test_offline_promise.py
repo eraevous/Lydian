@@ -1670,6 +1670,17 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.js", "é = 1; if (é) /'/.test(s); fetch(u); /'/;\n", "fetch")
         (self.repo / "src/a.js").unlink()
 
+    def test_unicode_names_in_function_heads_and_jsx(self):
+        # Codex on #33 (69599ca): "function é() {}" is a function expression whose body ends an
+        # expression, so "/" divides; JSX elements may have Unicode names too (<Été>).
+        (self.repo / "src/a.js").unlink(missing_ok=True)
+        self.flags("src/a.js", "const f = function é(){} / 2; fetch('/api/leak'); const g = function é(){} / 2;\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.jsx", "const x = <Été>Don't {fetch(url)} until it's ready</Été>;\n", "fetch")
+        (self.repo / "src/a.jsx").unlink()
+        self.assertEqual(self.clean("src/a.jsx", "const x = <Été>fetch(url) isn't run</Été>;\n"), 1)
+        (self.repo / "src/a.jsx").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
