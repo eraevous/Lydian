@@ -1411,6 +1411,28 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.svg", '<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>go()</s:script><s:text>fetch(u) is text</s:text></svg>\n'), 1)
         (self.repo / "src/i.svg").unlink()
 
+    def test_framework_handlers_not_read_from_script_strings(self):
+        # Codex on #33 (00506b2): handler text inside a framework <script> (a string, a comment) is
+        # inert; only a tag's attributes are handlers, brace-delimited or not.
+        for rel, source in [("src/c.svelte", '<script>const example = "onclick={fetch(url)}";</script>'),
+                            ("src/c.vue", '<script>const example = "@click={fetch(url)}";</script><template><p>x</p></template>'),
+                            ("src/c.svelte", "<script>const t = '<b onclick=\"fetch(u)\">';</script>"),
+                            ("src/c.vue", "<script>// <b @click='fetch(u)'>\n</script><template><p>x</p></template>")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        # Must-flag: brace handlers on tags, including Svelte modifiers and a Vue brace value.
+        for rel, source in [("src/c.svelte", "<button on:click|once={() => fetch(u)}>x</button>"),
+                            ("src/c.svelte", "<script>let a;</script><button title={a > 1} onclick={fetch}>x</button>"),
+                            ("src/c.vue", "<template><b @click={fetch(u)}>x</b></template>")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/c.vue", "src/c.svelte"):
+            (self.repo / stale).unlink(missing_ok=True)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

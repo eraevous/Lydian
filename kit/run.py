@@ -2623,6 +2623,7 @@ HTML_TAG = re.compile(r"<[A-Za-z][^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*
 HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 VUE_DIRECTIVE = re.compile(r"(?i)[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*")
 HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>][^\t\n\f\r >]*)))?")
+FRAMEWORK_HANDLER = re.compile(r"(?i)(?:on:?[\w|]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 TAG_NAME = re.compile(r"<(/?)([A-Za-z][^\t\n\f\r />\"']*)")
@@ -2975,25 +2976,27 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
                 if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
                     bodies.append((script.group(2), _xml_text(script.group(2))) if foreign else script.group(2))
-            # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
-            # matching "}" (Codex on #33, 781ce81), in Svelte and Vue only: in plain HTML the same
-            # text in a script string or a text node is inert, and a real onclick={...} there is an
-            # unquoted attribute value, read with each tag's attributes below (Codex on #33, d7b0ea7).
-            for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live if framework else ""):
-                # Balanced with the JS scanner itself, so a "}" in a comment, string or regex literal
-                # doesn't close it (on:click={() => /}/.test(v) && fetch(u)}; Codex on #33, 6de6e66).
-                end = _scan_code(live, m.end(), False, True)[1]
-                bodies.append(live[m.end():max(m.end(), end - 1)])
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
-                # Only a tag's attributes are handlers: the same text in a text node or in another
-                # attribute's value is displayed (Codex on #33, ac356c7). In Svelte, {...}
-                # expressions are blanked before tags are found, so a ">" in one can't end a tag
-                # early; values are read from the unblanked text.
-                masked = _svelte_braces_blanked(live) if framework == "svelte" else live
+                # Only a tag's attributes are handlers: the same text in a text node, in another
+                # attribute's value or in a <script> or <style> body is inert (Codex on #33,
+                # ac356c7 and 00506b2). Script and style bodies are blanked before tags are found,
+                # and in Svelte so are {...} expressions, so a ">" in one can't end a tag early.
+                # Values are read from the unblanked text. A Svelte brace value (on:click={...},
+                # onclick={...}; Codex on #33, 781ce81) is read to its matching "}" by the JS
+                # scanner, so a "}" in a comment, string or regex doesn't close it (6de6e66).
+                masked = _markup_mask(text, bodies=True, rcdata=plain, textarea=textarea, expressions=expr)
+                if framework == "vue":
+                    masked = _blank_spans(masked, pre)
+                masked = _svelte_braces_blanked(masked) if framework == "svelte" else masked
                 for tag in HTML_TAG.finditer(masked):
                     for attr in HTML_ATTR.finditer(masked, tag.start(1), tag.end(1)):
-                        if HANDLER_NAME.match(attr.group(1)) and attr.group(0) != attr.group(1):
+                        if FRAMEWORK_HANDLER.match(attr.group(1)) and attr.group(0) != attr.group(1):
+                            start = attr.start(4)
+                            if start >= 0 and live.startswith("{", start):
+                                end = _scan_code(live, start + 1, False, True)[1]
+                                bodies.append(live[start + 1:max(start + 1, end - 1)])
+                                continue
                             bodies.append(tuple(_html_unescape(live[attr.start(k):attr.end(k)])
                                                 for k in (2, 3, 4) if attr.start(k) >= 0))
             else:
