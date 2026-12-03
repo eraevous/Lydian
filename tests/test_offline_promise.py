@@ -2177,6 +2177,39 @@ class OfflinePromise(unittest.TestCase):
         self.write("src/a.py", "x = 1\n")
         self.assertEqual(kit.evaluate(self.repo, adapter, suite)["gate"], "passed")
 
+    def test_dom_apis_given_a_literal_url_fail(self):
+        for text in ["s.setAttribute('src', 'https://cdn.example.com/lib.js');\n",
+                     "Object.assign(document.createElement('script'), { src: 'https://cdn.example.com/lib.js' });\n",
+                     "new Audio('https://cdn.example.com/ding.mp3').play();\n",
+                     "new Worker('https://cdn.example.com/w.js');\n",
+                     "importScripts('https://cdn.example.com/lib.js');\n"]:
+            with self.subTest(text=text):
+                self.flags("src/app.js", text, "absolute-url cdn.example.com")
+
+    def test_dom_apis_given_a_relative_url_pass(self):
+        self.assertEqual(self.clean("src/app.js", "s.setAttribute('src', './lib.js');\nnew Audio('/ding.mp3');\n"
+                                    "importScripts('lib.js');\nconst o = { src: 'a.png' };\n"), 1)
+
+    def test_python_event_loop_connections_fail(self):
+        for call in ("create_connection(lambda: P(), 'example.com', 80)", "create_server(lambda: P(), '0.0.0.0', 80)",
+                     "create_datagram_endpoint(lambda: P(), remote_addr=('h', 53))", "sock_connect(s, ('h', 80))"):
+            with self.subTest(call=call):
+                self.flags("src/a.py", "import asyncio\nasync def m():\n    loop = asyncio.get_running_loop()\n"
+                           f"    await loop.{call}\n", "asyncio loop." + call.split("(")[0])
+
+    def test_python_create_connection_without_asyncio_passes(self):
+        # A database pool's own create_connection is not the event loop's.
+        self.assertEqual(self.clean("src/a.py", "def m(pool):\n    return pool.create_connection('db')\n"), 1)
+
+    def test_go_other_stdlib_network_calls_fail(self):
+        self.flags("src/main.go", 'package main\nimport "crypto/tls"\nfunc f() { tls.Dial("tcp", "x:443", nil) }\n', "tls.Dial")
+        self.flags("src/main.go", 'package main\nimport "net"\nfunc f() { net.LookupHost("example.com") }\n', "net.LookupHost")
+        self.flags("src/main.go", 'package main\nimport "net/smtp"\nfunc f() { smtp.SendMail("x:25", nil, "a", nil, nil) }\n',
+                   "smtp.SendMail")
+
+    def test_go_tls_config_passes(self):
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport "crypto/tls"\nvar c = &tls.Config{}\n'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

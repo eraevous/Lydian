@@ -2228,6 +2228,12 @@ URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
+# DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
+# in an object literal, new Audio/Image/Worker(...) and importScripts(...) (fresh-context review,
+# HO-LYD-20261202-4P34).
+ABSOLUTE_LOADER = re.compile(r"(?:\bsetAttribute\s*\(\s*[\"'`](?:src|href|action|formaction|poster|data|background|manifest)"
+                             r"[\"'`]\s*,|(?<![\w$])(?:src|href)\s*:|\bnew\s+(?:Audio|Image|Worker|SharedWorker)\s*\(|"
+                             r"(?<![\w$.])importScripts\s*\()\s*[\"'`]\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
@@ -2283,7 +2289,15 @@ def _balanced_body(text, start, open_="(", close=")"):
     return text[start:]
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
              "DefaultClient", "DefaultTransport", "Transport")
-GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer")
+GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer", "LookupHost", "LookupIP", "LookupAddr",
+          "LookupCNAME", "LookupMX", "LookupNS", "LookupTXT", "LookupSRV", "LookupPort")
+# crypto/tls and net/smtp clients (fresh-context review, HO-LYD-20261202-4P34); tls.Config alone
+# makes no connection.
+GO_TLS = ("Dial", "DialWithDialer", "Dialer")
+GO_SMTP = ("Dial", "SendMail")
+# Protocol-style asyncio reaches the network through the event loop (loop.create_connection(...)).
+OFFLINE_PY_LOOP = ("create_connection", "create_server", "create_datagram_endpoint", "create_unix_connection",
+                   "sock_connect", "start_tls")
 
 
 def _offline_python(text):
@@ -2340,6 +2354,13 @@ def _offline_python(text):
         for f in OFFLINE_PY_FORBIDDEN:
             if (name == f or name.startswith(f + ".")) and f not in found:
                 found.append(f)
+    # Only in a file that imports asyncio, so a connection pool's own create_connection passes
+    # (fresh-context review, HO-LYD-20261202-4P34).
+    if any(n == "asyncio" or n.startswith("asyncio.") for n in names):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in OFFLINE_PY_LOOP and f"asyncio loop.{node.func.attr}" not in found:
+                found.append(f"asyncio loop.{node.func.attr}")
     return found
 
 
@@ -2423,7 +2444,7 @@ def _absolute_urls_raw(text, css, drop_split=False):
     def keep(m, within):
         return not (drop_split and within[m.end(1):m.end(1) + 1] in ("\t", "\n", "\r"))
     found = [f"absolute-url {m.group(1).lower()}"
-             for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT))
+             for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_LOADER))
              for m in pattern.finditer(text) if keep(m, text)]
     for m in IMAGE_SET.finditer(text if css else ""):
         body = _balanced_body(text, m.end())
@@ -3581,15 +3602,17 @@ def _offline_go(text):
     # rather than decode Go strings here (Codex security review on #33, 367ac4d).
     if any(literal.startswith('"') and "\\" in literal for _, literal in specs):
         found.append("escaped import path")
-    imports = [(alias, literal[1:-1]) for alias, literal in specs if literal[1:-1] in ("net/http", "net")]
-    aliases = {"net/http": set(), "net": set()}
+    imports = [(alias, literal[1:-1]) for alias, literal in specs
+               if literal[1:-1] in ("net/http", "net", "crypto/tls", "net/smtp")]
+    aliases = {"net/http": set(), "net": set(), "crypto/tls": set(), "net/smtp": set()}
     for alias, path in imports:
         alias = alias.strip()
         if alias == ".":
             found.append(f"{path} dot-import")
         elif alias != "_":
             aliases[path].add(alias or path.rsplit("/", 1)[-1])
-    for path, members, label in (("net/http", GO_CLIENT, "http"), ("net", GO_NET, "net")):
+    for path, members, label in (("net/http", GO_CLIENT, "http"), ("net", GO_NET, "net"),
+                                 ("crypto/tls", GO_TLS, "tls"), ("net/smtp", GO_SMTP, "smtp")):
         for alias in aliases[path]:
             for member in members:
                 if re.search(r"(?<![\w.])" + re.escape(alias) + r"\s*\.\s*" + member + r"\b", code):
