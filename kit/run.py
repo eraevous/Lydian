@@ -2176,46 +2176,66 @@ def _jsx_view(text):
     return "".join(chars)
 
 
+MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3\s*>|$))"
+                          r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
+
+
+def _markup_mask(text, scripts=False, tags=False):
+    """The markup with HTML comments blanked (line breaks kept), read left to right so a "<!--"
+    inside a <script> or <style> element or a quoted attribute value opens nothing: those are
+    consumed whole first (Codex on #33, f79c0d8). With scripts, <script> and <style> elements are
+    blanked too; with tags, every tag (so only text nodes are left)."""
+    def blank(m):
+        keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(4))
+        return m.group(0) if keep else re.sub(r"[^\n]", " ", m.group(0))
+    return MARKUP_PARTS.sub(blank, text)
+
+
 def _offline_web(text, same_origin, markup, framework=None):
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
+        # A handler or script inside an HTML comment never runs (Codex on #33, f79c0d8); absolute
+        # URLs below are still read from the raw text, comments included.
+        live = _markup_mask(text)
         # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
         # (<script data-note=">">; Codex on #33, 781ce81).
-        bodies = re.findall(r"(?is)<script\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>(.*?)(?:</script\s*>|$)", text)
+        bodies = re.findall(r"(?is)<script\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>(.*?)(?:</script\s*>|$)", live)
         # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
         # matching "}" (Codex on #33, 781ce81).
-        for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", text):
+        for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live):
             # Balanced with the JS scanner itself, so a "}" in a comment, string or regex literal
             # doesn't close it (on:click={() => /}/.test(v) && fetch(u)}; Codex on #33, 6de6e66).
-            end = _scan_code(text, m.end(), False, True)[1]
-            bodies.append(text[m.end():max(m.end(), end - 1)])
+            end = _scan_code(live, m.end(), False, True)[1]
+            bodies.append(live[m.end():max(m.end(), end - 1)])
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
         bodies += [tuple(_html_unescape(v) for v in found) for found in
-                   re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
+                   re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)]
         # Template expressions run when the component renders, not only in handlers (Codex on #33,
         # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
         # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments
         # (Svelte {#await fetch(u)}, {x}; Vue {{ x }}), to its matching "}" by the JS scanner, and
         # in Vue its bound and directive attributes (:src="...", v-if="...", v-bind:title="...").
         if framework in ("svelte", "vue"):
-            rest = re.sub(r"(?is)<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\1\s*>|$)|<!--.*?(?:-->|$)",
-                          lambda m: " " * len(m.group(0)), text)
+            rest = _markup_mask(text, scripts=True)
+            # Vue interpolates {{ }} only in text nodes; its attribute expressions are read by the
+            # directive reader below (Codex on #33, f79c0d8).
+            scan = _markup_mask(text, scripts=True, tags=True) if framework == "vue" else rest
             # Vue runs only {{ ... }}; a single brace there is text (Codex on #33, 9fb9707).
             brace = "{{" if framework == "vue" else "{"
-            i = rest.find(brace)
+            i = scan.find(brace)
             while i >= 0:
                 # A Svelte block tag is not JS: {/if} is skipped whole (its "/" would open a regex
                 # that hides what follows), and {#if x}, {:else if x}, {@html x} lose the tag word.
-                close = framework == "svelte" and re.compile(r"\{\s*/[\w-]*\s*\}").match(rest, i)
+                close = framework == "svelte" and re.compile(r"\{\s*/[\w-]*\s*\}").match(scan, i)
                 if close:
-                    i = rest.find(brace, close.end())
+                    i = scan.find(brace, close.end())
                     continue
                 start = (i + 2 if framework == "vue"
-                         else re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(rest, i).end())
-                end = _scan_code(rest, start, False, True)[1]
-                bodies.append(rest[start:max(start, end - 1)])
-                i = rest.find(brace, max(end, i + 1))
+                         else re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(scan, i).end())
+                end = _scan_code(scan, start, False, True)[1]
+                bodies.append(scan[start:max(start, end - 1)])
+                i = scan.find(brace, max(end, i + 1))
             if framework == "vue":
                 bodies += [tuple(_html_unescape(v) for v in found) for found in
                            re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]

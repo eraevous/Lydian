@@ -501,6 +501,28 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "absolute-url cdn.example.com")
 
+    def test_html_comments_and_vue_attribute_text(self):
+        # Codex on #33 (f79c0d8): a handler inside an HTML comment never runs; Vue interpolates
+        # {{ }} only in text, not in a static attribute.
+        for rel, source in [("src/i.html", '<!-- <button onclick="fetch(url)">Load</button> -->'),
+                            ("src/i.html", "<!-- <script>fetch(url)</script> -->"),
+                            ("src/c.vue", '<template><p title="{{ fetch(url) }}">Text</p></template>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.html", "src/c.vue"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # "<!--" inside a script string or an attribute value opens no comment.
+        for source in ['<script>var s = "<!--"; fetch(u); // --></script>',
+                       '<p title="<!--">x</p><button onclick="fetch(u)">y</button><p title="-->">z</p>',
+                       "<!-- a --><button onclick=fetch(u)>y</button>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+        self.flags("src/c.vue", '<template><p title="x">{{ fetch(url) }}</p></template>\n', "fetch")
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.
