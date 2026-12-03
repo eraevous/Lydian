@@ -1574,6 +1574,31 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.js", "class Z extends (Object) {} /'/.test(s); fetch(u); /'/;\n", "fetch")
         (self.repo / "src/a.js").unlink()
 
+    def test_vue_dynamic_event_shorthand(self):
+        # Codex on #33 (63eefc7): @[event]="..." binds a handler like v-on:[event], so its value
+        # runs when the event fires.
+        for source in ['<template><button @[event]="fetch(url)">Go</button></template>',
+                       "<template><button @[a+b].prevent='fetch(u)'>Go</button></template>",
+                       '<template><button v-on="{ click: () => fetch(u) }">Go</button></template>']:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        (self.repo / "src/c.vue").unlink()
+        self.assertEqual(self.clean("src/c.vue", '<template><button @[event]="go()">Go</button></template>\n'), 1)
+        (self.repo / "src/c.vue").unlink()
+
+    def test_svg_files_parse_as_xml_without_a_declaration(self):
+        # Codex on #33 (63eefc7): an .svg file is XML whether or not it starts with "<?xml", so a
+        # prefixed root is foreign content and its script's character references are decoded.
+        for source in ['<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script>f&#101;tch("/api/leak")</s:script></s:svg>',
+                       '<svg xmlns="http://www.w3.org/2000/svg"><textarea><script>f&#x65;tch(u)</script></textarea></svg>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", source + "\n", "fetch")
+        (self.repo / "src/i.svg").unlink()
+        self.assertEqual(self.clean("src/i.svg", '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script>go()</s:script></s:svg>\n'), 1)
+        (self.repo / "src/i.svg").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

@@ -2655,7 +2655,9 @@ HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'
 # #33, 9fb766b).
 VUE_DIRECTIVE = re.compile(r"(?is)[:#].+|v-[\w-].*")
 HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>][^\t\n\f\r >]*)))?")
-FRAMEWORK_HANDLER = re.compile(r"(?i)(?:on:?[\w|]+|@[\w.:-]+|v-on:[\w.:-]+)$")
+# Any "@x" or "v-on..." attribute binds a handler, whatever its argument spells (@[event]; Codex on
+# #33, 63eefc7), as does a bare v-on with an object of handlers.
+FRAMEWORK_HANDLER = re.compile(r"(?is)(?:on:?[\w|]+|@.+|v-on(?::.*)?)$")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 TAG_NAME = re.compile(r"<(/?)([A-Za-z][^\t\n\f\r />\"']*)")
@@ -2916,14 +2918,14 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
 PREFIXED_RAW_TEXT = re.compile(r"(?i)(</?)([A-Za-z_][\w.-]*:)(script|style)(?=[\t\n\f\r />]|$)")
 
 
-def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, prefixed=True):
+def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, prefixed=True, xml=False):
     # In XML (a standalone SVG), a prefix bound to the SVG namespace names the same element, so
     # <s:script> runs (Codex on #33, 1a18208). Prefixes are not resolved: a reading with every
     # prefixed script or style tag unprefixed (same length) is added, which can only add.
     if prefixed and markup and framework is None and PREFIXED_RAW_TEXT.search(text):
         unprefixed = PREFIXED_RAW_TEXT.sub(lambda m: m.group(1) + m.group(3) + " " * len(m.group(2)), text)
-        return list(dict.fromkeys(_offline_web(text, same_origin, markup, framework, jsx, depth, False)
-                                  + _offline_web(unprefixed, same_origin, markup, framework, jsx, depth, False)))
+        return list(dict.fromkeys(_offline_web(text, same_origin, markup, framework, jsx, depth, False, xml)
+                                  + _offline_web(unprefixed, same_origin, markup, framework, jsx, depth, False, xml)))
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
@@ -2932,7 +2934,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         # <textarea> holds text only in plain HTML: in inline SVG or MathML, and in an .svg file,
         # it is an ordinary element whose children parse (and a <script> there runs).
         # Which namespace a textarea is in is read per element (Codex on #33, 70754a9).
-        plain = framework is None and not re.match(r"\s*<\?xml", text)
+        # An .svg file is XML with or without a declaration (Codex on #33, 63eefc7).
+        plain = framework is None and not xml and not re.match(r"\s*<\?xml", text)
         # Svelte and Vue parse a textarea's contents themselves (expressions included), so it is
         # kept whole there; only inline SVG or MathML, or an .svg file, makes it an ordinary element.
         textarea = "html" if plain else bool(framework)
@@ -3468,7 +3471,7 @@ def offline_promise(root, config, policy):
             found = _offline_web(read(path), same_origin,
                                  lower.endswith(OFFLINE_MARKUP_EXT),
                                  next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None),
-                                 lower.endswith((".jsx", ".tsx")))
+                                 lower.endswith((".jsx", ".tsx")), xml=lower.endswith(".svg"))
         elif lower.endswith(OFFLINE_CSS_EXT):
             text = read(path)
             found = _absolute_urls(text)
