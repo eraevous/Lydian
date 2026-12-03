@@ -657,6 +657,26 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.assertEqual(self.clean(rel, source + "\n"), 1)
 
+    def test_jsx_starts_only_in_code(self):
+        # Codex on #33 (66dfd15): a "<p>" in a comment or string opens no element, so it can't
+        # blank the code after it.
+        for rel, source in [("src/c.jsx", "// Example: return <p>\nfetch(url);"),
+                            ("src/c.tsx", "/* (<p> */\nfetch(url);"),
+                            ("src/c.jsx", "const s = '(<p>';\nfetch(url);"),
+                            ("src/c.jsx", "const t = `(<p>`;\nfetch(url);"),
+                            ("src/c.jsx", "const A = () => <p>Don't</p>; const B = () => <p>it's {fetch(u)}</p>;")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.jsx", "src/c.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/c.jsx", "src/c.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/c.jsx", "// a <p> note\nconst A = () => <p>fetch(url) is text</p>;\n"), 1)
+        import time
+        start = time.monotonic()
+        kit._offline_web('"\\' * 40000, False, False, None, True)
+        self.assertLess(time.monotonic() - start, 2.0)
+
     def test_many_slashes_and_deep_jsx(self):
         # The JS scanner no longer rebuilds all the code scanned so far at every "/" (many
         # slashes were quadratic), and JSX nested past any real component fails closed quickly.

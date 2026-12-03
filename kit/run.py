@@ -2164,13 +2164,48 @@ def _offline_script(text, same_origin):
 JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn))\s*<(?=[A-Za-z_$>])")
 
 
-def _jsx_view(text):
+def _js_lexical_mask(text):
+    """For each position, whether it lies in a JS comment, string or template literal (one pass,
+    no backtracking). A quote left open at the end of its line opens nothing, as in the scanner."""
+    mask, i, n = bytearray(len(text)), 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+        elif c == "`":
+            end = text.find("`", i + 1)
+            end = n if end < 0 else end + 1
+        elif c in "'\"":
+            j = i + 1
+            while j < n and text[j] not in (c, "\n"):
+                j += 2 if text[j] == "\\" else 1
+            if j < n and text[j] == c:
+                end = j + 1
+            else:
+                i = j          # unterminated: the rest of its line stays code, scanned once
+                continue
+        else:
+            i += 1
+            continue
+        mask[i:end] = b"\x01" * (end - i)
+        i = end
+    return mask
+
+
+def _jsx_view(text, lexical=False):
     """The text with JSX text nodes blanked (newlines kept) and everything else as it was: tags,
     attribute values and {...} expressions stay, so the JS scanner reads them as code and strings.
     Each {...} container is a region of its own, searched for JSX in turn, so text nested in one
     ({ok && <p>Don't ... it's</p>}) is blanked too (Codex on #33, 2367ade). A queue of regions,
     not recursion, so deep nesting can't exhaust the stack."""
     chars, n = list(text), len(text)
+    # With lexical, a "<" inside a comment, string or template literal starts no element (Codex on
+    # #33, 66dfd15); callers keep both readings, so neither can hide what the other sees.
+    outside = _js_lexical_mask(text) if lexical else None
     regions = [(0, n)]
     # Each region is read again for JSX, so the total read grows with nesting depth: past a budget
     # far above any real component, the file fails closed rather than slowing the run down.
@@ -2183,8 +2218,8 @@ def _jsx_view(text):
         i = lo
         for start in JSX_START.finditer(text, lo, hi):
             j = text.index("<", start.start())
-            if j < i:
-                continue          # inside an element already read
+            if j < i or (outside is not None and outside[j]):
+                continue          # inside an element already read, or not code
             depth, mode = 0, "tag"
             while j < n:
                 if mode == "tag":
@@ -2402,15 +2437,19 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # misread (a TS cast taken for a tag) can only add, never hide (Codex on #33, 854114a).
         # In a .jsx or .tsx file JSX is the grammar, so only that reading counts: its text is text
         # (<p>fetch(url)</p>; Codex on #33, 59fd21c). Elsewhere both readings are kept.
+        # Two JSX readings: one where "<" can start an element anywhere, one where only in code.
+        # A "<p>" in a comment can't hide code from the second, and JSX-text apostrophes that pair
+        # like a string can't hide an element from the first.
         try:
-            view = _jsx_view(text)
+            views = [_jsx_view(text), _jsx_view(text, lexical=True)]
         except ValueError:
             found.append("JSX nested too deeply to read (fails closed)")
         else:
+            seen = [api for view in views for api in _offline_script(view, same_origin)]
             if jsx:
-                found = _offline_script(view, same_origin)
+                found = list(dict.fromkeys(seen))
             else:
-                found += [api for api in _offline_script(view, same_origin) if api not in found]
+                found += [api for api in dict.fromkeys(seen) if api not in found]
     if markup:
         found += _meta_refresh_urls(text)
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
