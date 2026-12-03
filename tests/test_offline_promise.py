@@ -1162,6 +1162,52 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/a.js", source + "\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_tag_names_end_only_at_ascii_whitespace(self):
+        # Codex security review on #33 (bd47ee1): HTML ends a tag name or an attribute only at
+        # ASCII whitespace (tab, LF, FF, CR, space), "/" or ">". U+00A0 and U+000B are part of the
+        # name, so <style > is an ordinary element whose nested script runs.
+        for rel, source in [("src/i.html", "<style ><script>fetch(url)</script></style >"),
+                            ("src/i.html", "<style\u000b><script>fetch(url)</script></style\u000b>"),
+                            ("src/i.html", "<textarea ><b onclick=fetch(u)>x</b></textarea >"),
+                            ("src/i.html", "<title ><script>fetch(url)</script></title >"),
+                            ("src/c.vue", "<template><pre a v-pre>{{ fetch(u) }}</pre></template>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        (self.repo / "src/c.vue").unlink()
+        # Clean decoys: ASCII whitespace, including form feed, still ends the name.
+        for source in ["<style\t>fetch(url)</style>", "<style\f>fetch(url)</style\f>",
+                       "<textarea\r>fetch(url)</textarea>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+        self.assertEqual(self.clean("src/c.vue", "<template><pre a v-pre>{{ fetch(u) }}</pre></template>\n"), 1)
+        (self.repo / "src/c.vue").unlink()
+
+    def test_jsx_after_division(self):
+        # Codex security review on #33 (bd47ee1): "/" can be division before a JSX element, so
+        # the element's text apostrophes can't pair up and hide an expression after it.
+        for rel in ("src/a.jsx", "src/a.tsx"):
+            for op in ("/", "/ /* c */"):
+                with self.subTest(rel=rel, op=op):
+                    for stale in ("src/a.jsx", "src/a.tsx"):
+                        (self.repo / stale).unlink(missing_ok=True)
+                    self.flags(rel, f"const x = 1 {op} <p>Don't {{fetch(url)}} until it's ready</p>;\n", "fetch")
+        # Must-flag kept: after a regex literal, "<b" is still read as a comparison.
+        for stale in ("src/a.jsx", "src/a.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.flags("src/a.jsx", "if (/a/ <b) fetch(u);\n", "fetch")
+        # Clean decoys: the added reading invents nothing for JSX after "/" or for a comparison
+        # after a regex. (Call-like JSX text after "/" still flags: the existing readings, which
+        # take "/" as a possible regex end, are kept and their findings added.)
+        for source in ["const x = 1 / <p>Don't stop, it's fine</p>;", "if (/a/ <b) go();"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.jsx").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.jsx", source + "\n"), 1)
+        (self.repo / "src/a.jsx").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

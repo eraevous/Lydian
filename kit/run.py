@@ -1997,9 +1997,9 @@ ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|bac
 # Codex security review on #33, c2b0d8f).
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
 # security review on #33, bc44b3c).
-SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
+SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\t\n\f\r \"'>]+))")
 # A link's ping attribute lists URLs that are POSTed to when it is followed (Codex on #33, 7caa9dc).
-PING = re.compile(r"(?i)(?<![\w-])ping\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
+PING = re.compile(r"(?i)(?<![\w-])ping\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\t\n\f\r \"'>]+))")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 # Whitespace and comments between the keyword and the string, written so no character can be
 # matched two ways (CodeQL flagged exponential backtracking in /\*.*?\*/ repeated): one whitespace
@@ -2346,7 +2346,7 @@ def _js_lexical_mask(text):
     return mask
 
 
-def _jsx_can_start(text, mask, previous, j):
+def _jsx_can_start(text, mask, previous, j, slash=False):
     """Whether the "<" at j can open a JSX element: the last character before it that is not
     whitespace or comment (comments between are fine: return /* x */ <p>; Codex on #33, 96d60fe)
     is an operator or opening bracket, or ends an expression keyword, or there is none."""
@@ -2357,11 +2357,26 @@ def _jsx_can_start(text, mask, previous, j):
         return True
     # After an arithmetic or bitwise operator an expression starts too (1 + <p>; Codex on #33,
     # 5deed62), but not after a postfix ++ or -- (i++ <b is a comparison). "/" is left out, as it
-    # may end a regex literal (/a/ <b), and "<", as "<<" is a shift (a <<b).
+    # may end a regex literal (/a/ <b), and "<", as "<<" is a shift (a <<b). With slash, "/" is
+    # taken as division (1 / <p>; Codex security review on #33, bd47ee1): callers add that
+    # reading to the others, so neither choice can hide what the other sees.
+    if slash and text[k] == "/":
+        return True
     if text[k] in "+-*%^~":
         return not (text[k] in "+-" and k and text[k - 1] == text[k])
     word = re.search(r"(?<![\w$.])[A-Za-z_$][\w$]*$", text[max(0, k - 15):k + 1])
     return bool(word) and word.group(0) in JSX_KEYWORDS
+
+
+def _slash_before_element(text):
+    """Whether some "<" that could open an element has "/" as the code character before it, so a
+    reading that takes that "/" as division can differ from the others."""
+    if "/" not in text:
+        return False
+    mask = _js_lexical_mask(text)
+    previous = _previous_significant(text, mask)
+    return any(previous[m.start()] >= 0 and text[previous[m.start()]] == "/"
+               for m in re.finditer(r"<(?=[A-Za-z_$>])", text))
 
 
 def _previous_significant(text, mask):
@@ -2375,7 +2390,7 @@ def _previous_significant(text, mask):
     return previous
 
 
-def _jsx_view(text, lexical=False, generic_extends=True):
+def _jsx_view(text, lexical=False, generic_extends=True, slash=False):
     """The text with JSX text nodes blanked (newlines kept) and everything else as it was: tags,
     attribute values and {...} expressions stay, so the JS scanner reads them as code and strings.
     Each {...} container is a region of its own, searched for JSX in turn, so text nested in one
@@ -2399,7 +2414,7 @@ def _jsx_view(text, lexical=False, generic_extends=True):
         i = lo
         for start in re.compile(r"<(?=[A-Za-z_$>])").finditer(text, lo, hi):
             j = start.start()
-            if j < i or (outside is not None and outside[j]) or not _jsx_can_start(text, mask, previous, j):
+            if j < i or (outside is not None and outside[j]) or not _jsx_can_start(text, mask, previous, j, slash):
                 continue          # inside an element already read, not code, or not an expression start
             depth, mode = 0, "tag"
             while j < n:
@@ -2505,22 +2520,24 @@ def _skip_trivia(text, i, window=4096):
 # its ">" (</script data-x>, </script/>; Codex on #33, 28c4a20), as the browser reads it.
 # A comment may be empty and closed at once ("<!-->", "<!--->"), and a bogus comment ("<!x",
 # "<?x", "</ " then no letter) ends at the first ">", quotes or not (Codex on #33, 9e28d35).
+# "Whitespace" in tag names and attributes is HTML's ASCII set (tab, LF, FF, CR, space), not
+# Python's \s: <style\u00a0> is an element named "style\u00a0" (Codex security review on #33, bd47ee1).
 # A start tag's name likewise ends only at whitespace, "/" or ">": <style-guide> is a custom
 # element, not a <style> that runs to the end of the file (Codex on #33, bf99047).
-MARKUP_PARTS = re.compile(r"(?is)(<!--(?:-?>|.*?(?:--!?>|$))|<[!?][^>]*>?|</(?![A-Za-z])[^>]*>?)|(<(script|style)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\s/>])[^>]*>?|$))"
-                          r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))"
+MARKUP_PARTS = re.compile(r"(?is)(<!--(?:-?>|.*?(?:--!?>|$))|<[!?][^>]*>?|</(?![A-Za-z])[^>]*>?)|(<(script|style)(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\t\n\f\r />])[^>]*>?|$))"
+                          r"|(<textarea(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\t\n\f\r />])[^>]*>?|$))"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
-SCRIPT_ELEMENT = re.compile(r"(?is)<script(?=[\s/>]|$)((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script(?=[\s/>])[^>]*>?|$)|$)")
+SCRIPT_ELEMENT = re.compile(r"(?is)<script(?=[\t\n\f\r />]|$)((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script(?=[\t\n\f\r />])[^>]*>?|$)|$)")
 # The same parts with no textarea branch (a never-matching group keeps the numbering): where
 # <textarea> is an ordinary element (inline SVG or MathML, an .svg file), its children parse.
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
-    r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))", "|((?!))"))
+    r"|(<textarea(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\t\n\f\r />])[^>]*>?|$))", "|((?!))"))
 # In SVG and MathML, a start tag ending in a real "/>" (after whitespace, a quote or the name,
 # not inside an unquoted value) closes the element, so "<style/>" and "<script/>" are empty and the
 # markup after them parses (Codex on #33, 32e3988). Such a tag falls through to the plain tag
 # branch; the attributes are read atomically so many unclosed tags stay linear.
-FOREIGN_SELF_CLOSING = (r"(?!<(?:script|style)(?=[\s/>]|$)(?>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)"
-                        r"(?:(?<=[\s\"']/)|(?<=<script/)|(?<=<style/))>)")
+FOREIGN_SELF_CLOSING = (r"(?!<(?:script|style)(?=[\t\n\f\r />]|$)(?>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)"
+                        r"(?:(?<=[\t\n\f\r \"']/)|(?<=<script/)|(?<=<style/))>)")
 # And a CDATA section is text, so a "</script>" inside one doesn't end the element (Codex on #33,
 # 662611f), nor does one inside an XML comment or processing instruction, which are nodes of their
 # own (8a1e4ef); HTML raw text has neither, so this holds in foreign content only.
@@ -2538,9 +2555,9 @@ assert FOREIGN_SELF_CLOSING in MARKUP_PARTS_NO_TEXTAREA.pattern
 # plaintext, which holds the rest of the document. They take the textarea group's place.
 TEXT_ONLY = ("textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")
 MARKUP_PARTS_HTML = re.compile(MARKUP_PARTS.pattern.replace(
-    r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))",
-    "|(" + "|".join(rf"<{name}(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</{name}(?=[\s/>])[^>]*>?|$)"
-                    for name in TEXT_ONLY) + r"|<plaintext(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*)"), re.I | re.S)
+    r"|(<textarea(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\t\n\f\r />])[^>]*>?|$))",
+    "|(" + "|".join(rf"<{name}(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</{name}(?=[\t\n\f\r />])[^>]*>?|$)"
+                    for name in TEXT_ONLY) + r"|<plaintext(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*)"), re.I | re.S)
 assert MARKUP_PARTS_HTML.groups == MARKUP_PARTS.groups and "plaintext" in MARKUP_PARTS_HTML.pattern
 JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
             "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
@@ -2548,12 +2565,12 @@ JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "a
             "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript"}
 
 
-HTML_TAG = re.compile(r"<[A-Za-z][^\s/>\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
-HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\s/>\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
-HTML_ATTR = re.compile(r"([^\s\"'>/=]+)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*)))?")
+HTML_TAG = re.compile(r"<[A-Za-z][^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
+HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
+HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*)))?")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
-TAG_NAME = re.compile(r"<(/?)([A-Za-z][^\s/>\"']*)")
+TAG_NAME = re.compile(r"<(/?)([A-Za-z][^\t\n\f\r />\"']*)")
 VOID_ELEMENTS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 
 
@@ -2561,7 +2578,7 @@ def _self_closing(tag):
     """Whether a start tag ends in "/>" the parser takes as self-closing: the "/" right after the
     name, a quote or whitespace. After an unquoted value it is part of the value (<svg x=a/>), and
     anything else reads as not self-closing, which keeps more of the file in view."""
-    return bool(re.search(r"(?:^<[A-Za-z][^\s/>\"']*|[\s\"'])/>$", tag))
+    return bool(re.search(r"(?:^<[A-Za-z][^\t\n\f\r />\"']*|[\t\n\f\r \"'])/>$", tag))
 
 
 def _markup_parts(text, textarea, expressions=None, foreign_out=None):
@@ -2696,8 +2713,8 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
         if (bodies and m.group(2) and not scripts) or (rcdata and m.group(4)):
             # Only the contents: the opening tag stays readable, and the closing tag stays so the
             # element still ends where it did.
-            head = re.match(r"(?is)<(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript|plaintext)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
-            tail = re.search(r"(?is)</(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)(?=[\s/>])[^>]*>?$", m.group(0))
+            head = re.match(r"(?is)<(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript|plaintext)(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
+            tail = re.search(r"(?is)</(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)(?=[\t\n\f\r />])[^>]*>?$", m.group(0))
             end = len(m.group(0)) - (len(tail.group(0)) if tail else 0)
             return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):max(len(head), end)]) + m.group(0)[max(len(head), end):]
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
@@ -2780,7 +2797,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # would cut a tag short), and before v-pre blanking: a v-pre element's attributes
                 # are static, so its href still runs.
                 bodies += [found for value in re.findall(
-                    r"(?is)=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)
+                    r"(?is)=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*))", live)
                     for found in [_javascript_url(next((v for v in value if v), ""))] if found]
             if framework == "vue":
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
@@ -2805,7 +2822,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
                 bodies += [tuple(_html_unescape(v) for v in found) for found in
-                           re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)]
+                           re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*))", live)]
             else:
                 # In plain HTML and SVG a handler is an attribute of a real tag: read each tag's
                 # attributes in order, so "onclick=..." inside another attribute's value or in text is
@@ -2867,7 +2884,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                     bodies += [_html_unescape(arg) for arg in
                                re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
                     bodies += [tuple(_html_unescape(v) for v in found) for found in
-                               re.findall(r"(?is)(?<![\w-])(?:[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", rest)]
+                               re.findall(r"(?is)(?<![\w-])(?:[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*))", rest)]
             return bodies
 
         bodies = read(None)
@@ -2893,6 +2910,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             # the readings below take extends as a prop (Codex security review on #33, 5d8f9ee).
             if re.search(r"<\s*[A-Za-z_$][\w$]*\s+extends\b", text):
                 views += [_jsx_view(text, generic_extends=False), _jsx_view(text, lexical=True, generic_extends=False)]
+            if _slash_before_element(text):
+                views += [_jsx_view(text, slash=True), _jsx_view(text, lexical=True, slash=True)]
         except ValueError:
             found.append("JSX nested too deeply to read (fails closed)")
         else:
@@ -2922,7 +2941,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                             found += _offline_web(reading, same_origin, True, None, False, depth + 1)
                     else:
                         found.append(doc[0])
-                if not re.match(r"(?i)<iframe(?=[\s/>]|$)", tag.group(0)):
+                if not re.match(r"(?i)<iframe(?=[\t\n\f\r />]|$)", tag.group(0)):
                     continue
                 if attr.group(1).lower() == "srcdoc":
                     doc = _html_unescape(next((v for v in attr.groups()[1:] if v is not None), ""))
@@ -3036,7 +3055,7 @@ def _meta_refresh_urls(text, rcdata=False, textarea=True):
     like any absolute URL, so an allow line names the host."""
     found = []
     for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=rcdata, textarea=textarea)):
-        if not re.match(r"(?i)<meta(?=[\s/>]|$)", tag.group(0)):
+        if not re.match(r"(?i)<meta(?=[\t\n\f\r />]|$)", tag.group(0)):
             continue
         attrs = {}
         for attr in HTML_ATTR.finditer(tag.group(1)):
