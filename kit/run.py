@@ -2782,10 +2782,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             else:
                 found += [api for api in dict.fromkeys(seen) if api not in found]
     if markup:
-        found += _meta_refresh_urls(text) + _import_map_urls(text)
+        # These readers mask text-only contents as the handler reader does, so an iframe, meta
+        # or import map spelled inside a textarea or title makes nothing (Codex on #33, 87efa40).
+        found += _meta_refresh_urls(text, plain, textarea) + _import_map_urls(text, textarea)
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
         # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
-        for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
+        for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
             for attr in HTML_ATTR.finditer(tag.group(1)):
                 # A data: URL holding an HTML, XML or SVG document (<iframe src>, <object data>,
                 # <embed src>) is loaded and run like srcdoc (Codex security review on #33,
@@ -2839,7 +2841,7 @@ def _data_url_document(value):
     return body.decode("utf-8", "replace")
 
 
-def _import_map_urls(text):
+def _import_map_urls(text, textarea=True):
     """The absolute targets of <script type="importmap"> elements, which point module specifiers
     at URLs the page then loads (Codex on #33, 7bad8a1). The map is read as JSON, so escapes are
     decoded; every string value counts, scoped mappings included. A map that isn't JSON is
@@ -2847,7 +2849,7 @@ def _import_map_urls(text):
     target is read as the URL parser reads it: tabs and line breaks dropped, edge spaces and
     controls stripped. Reported like any absolute URL, so an allow line names the host."""
     found = []
-    for part in MARKUP_PARTS.finditer(text):
+    for part in _markup_parts(text, textarea):
         script = part.group(2) and part.group(3).lower() == "script" and SCRIPT_ELEMENT.match(part.group(2))
         if not script or script.group(2) is None:
             continue
@@ -2878,14 +2880,14 @@ def _import_map_urls(text):
 REFRESH_CONTENT = re.compile(r"(?is)\s*[\d.]+[;,\s]\s*(?:url\s*=\s*)?[\"']?\s*([^\"']*)")
 
 
-def _meta_refresh_urls(text):
+def _meta_refresh_urls(text, rcdata=False, textarea=True):
     """The absolute targets of <meta http-equiv="refresh" content="N;url=...">, which navigates
     without any script (Codex security review on #33, dfdafe5). Read from real tags' attribute
     tokens (script and style contents blanked), decoded once, with the refresh grammar: a delay of
     digits and dots, then ";" "," or whitespace, an optional "url=", an optional quote. Reported
     like any absolute URL, so an allow line names the host."""
     found = []
-    for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
+    for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=rcdata, textarea=textarea)):
         if not re.match(r"(?i)<meta(?=[\s/>]|$)", tag.group(0)):
             continue
         attrs = {}

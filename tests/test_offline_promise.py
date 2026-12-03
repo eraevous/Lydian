@@ -866,6 +866,26 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
 
+    def test_nested_documents_in_text_only_elements(self):
+        # Codex on #33 (87efa40): an iframe, meta refresh or import map spelled inside a textarea
+        # or title is text, so no nested document, navigation or module map comes of it.
+        for source in ['<textarea><iframe srcdoc="&lt;script&gt;fetch(url)&lt;/script&gt;"></iframe></textarea>',
+                       '<textarea><iframe src="data:text/html;base64,PHNjcmlwdD5mZXRjaCh1KTwvc2NyaXB0Pg=="></iframe></textarea>',
+                       '<title><meta http-equiv="refresh" content="0;url=https://evil.example/x"></title>',
+                       '<textarea><script type="importmap">{"imports":{"x":"https://cdn.example.com/x.js"}}</script></textarea>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        # Must-flag: inside SVG a textarea's children parse, and an iframe's own srcdoc and src
+        # are still read.
+        for source, needle in [('<svg><textarea><iframe srcdoc="&lt;script&gt;fetch(u)&lt;/script&gt;"></iframe></textarea></svg>', "fetch"),
+                               ('<iframe srcdoc="&lt;script&gt;fetch(u)&lt;/script&gt;"></iframe>', "fetch"),
+                               ('<textarea>x</textarea><iframe src="data:text/html;base64,PHNjcmlwdD5mZXRjaCh1KTwvc2NyaXB0Pg=="></iframe>', "fetch")]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", needle)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
