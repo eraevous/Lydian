@@ -1657,6 +1657,19 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "function f(){ return {} / 2 / 1; }\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_unicode_identifiers_are_not_keywords(self):
+        # Codex on #33 (df8047c): "éif" and "ÿreturn" are identifiers, not if and return, so the
+        # "/" after their calls or values divides.
+        for source in ["function éif() { return 8; } éif() / 2; fetch('/api/leak'); éif() / 2;",
+                       "const ÿreturn = 8; ÿreturn / 2; fetch(u); ÿreturn / 2;"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Must-flag kept: a real keyword after a Unicode identifier statement.
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.js", "é = 1; if (é) /'/.test(s); fetch(u); /'/;\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

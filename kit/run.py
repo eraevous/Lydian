@@ -840,7 +840,9 @@ def _trailing_word(text):
     while j and (text[j - 1] == "$" or re.match(r"\w", text[j - 1])):
         j -= 1
     k = j
-    while k < len(text) and text[k] not in IDENT_START:
+    # The identifier starts at the first character that can start one: only leading digits are
+    # skipped, so a Unicode letter stays part of it (éif is not if; Codex on #33, df8047c).
+    while k < len(text) and text[k] not in IDENT_START and (text[k].isdigit() or not re.match(r"\w", text[k])):
         k += 1
     return _Word(text[k:], k) if k < len(text) else None
 
