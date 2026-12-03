@@ -2656,7 +2656,7 @@ def _markup_parts(text, textarea, expressions=None, foreign_out=None):
 
 
 MARKUP_START = re.compile(r"<[A-Za-z/!?]")
-SCRIPT_DATA_TOKEN = re.compile(r"(?i)(<!--)|(-->)|(</script)(?=[\t\n\f\r />])|(<script)(?=[\t\n\f\r />])")
+SCRIPT_DATA_TOKEN = re.compile(r"(?i)(<!--)|(</script)(?=[\t\n\f\r />])|(<script)(?=[\t\n\f\r />])")
 SCRIPT_CLOSE = re.compile(r"(?i)</script[^>]*>?")
 
 
@@ -2665,15 +2665,25 @@ def _script_data_end(text, i):
     The tokenizer's escape states are followed (Codex on #33, ac356c7): after "<!--" a "<script"
     enters the double-escaped state, where "</script" only returns to the escaped state, and
     "-->" returns to plain script data from either."""
-    state = 0   # 0 script data, 1 escaped, 2 double-escaped
-    while (m := SCRIPT_DATA_TOKEN.search(text, i)):
+    # Only "-->" leaves an escaped state here ("--!>" does not, unlike in a comment). It is found
+    # with str.find, kept until passed, so the walk stays linear.
+    state, dashes, m = 0, -2, None   # state: 0 script data, 1 escaped, 2 double-escaped
+    searched = False
+    while True:
+        if dashes != -1 and dashes < i:
+            dashes = text.find("-->", i)
+        if not searched or (m and m.start() < i):
+            m, searched = SCRIPT_DATA_TOKEN.search(text, i), True
+        if dashes >= 0 and (not m or dashes < m.start()):
+            state, i = 0, dashes + 3
+            continue
+        if not m:
+            break
         if m.group(1):
             if not state:
                 state = 1
             i = m.start() + 2   # "<!-->" and "<!--->" close at once: the dashes are shared
         elif m.group(2):
-            state, i = 0, m.end()
-        elif m.group(3):
             if state != 2:
                 return m.start()
             state, i = 1, m.end()
