@@ -522,6 +522,27 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/i.html", source + "\n", "fetch")
         (self.repo / "src/i.html").unlink()
         self.flags("src/c.vue", '<template><p title="x">{{ fetch(url) }}</p></template>\n', "fetch")
+        (self.repo / "src/c.vue").unlink()
+        # Codex on #33 (8af81e0): a "<" inside {{ }} is JS, not a tag.
+        for source in ["<template><p>{{ a <b ? fetch(url) : value }}</p></template>",
+                       "<template><p>{{ a<b ? 1 : 2 }} {{ fetch(u) }}</p></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        (self.repo / "src/c.vue").unlink()
+        # A handler is an attribute of a real tag: handler-like text in another attribute's value
+        # or in a text node is inert in HTML; a live one after them is still found.
+        for source in ['<div title="onclick=\'fetch(url)\'">Example</div>', '<p>Example: onclick="fetch(url)"</p>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        for source in ['<div title="x" onclick="fetch(u)">y</div>', "<p>text</p><button\nonclick=fetch(u)>y</button>",
+                       '<div title="a>b" onclick="fetch(u)">y</div>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+        self.flags("src/c.svelte", '<button disabled={a > b} onclick="fetch(u)">y</button>\n', "fetch")
 
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string

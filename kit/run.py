@@ -2180,6 +2180,12 @@ MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
 
 
+HTML_TAG = re.compile(r"<[A-Za-z][^\s/>\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
+HTML_ATTR = re.compile(r"([^\s\"'>/=]+)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*)))?")
+HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
+VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
+
+
 def _markup_mask(text, scripts=False, tags=False):
     """The markup with HTML comments blanked (line breaks kept), read left to right so a "<!--"
     inside a <script> or <style> element or a quoted attribute value opens nothing: those are
@@ -2209,8 +2215,19 @@ def _offline_web(text, same_origin, markup, framework=None):
             end = _scan_code(live, m.end(), False, True)[1]
             bodies.append(live[m.end():max(m.end(), end - 1)])
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
-        bodies += [tuple(_html_unescape(v) for v in found) for found in
-                   re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)]
+        if framework:
+            bodies += [tuple(_html_unescape(v) for v in found) for found in
+                       re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)]
+        else:
+            # In plain HTML and SVG a handler is an attribute of a real tag: read each tag's
+            # attributes in order, so "onclick=..." inside another attribute's value or in text is
+            # inert (Codex on #33, 8af81e0). A tag ends where the browser ends it, at a ">" outside
+            # quotes. Svelte and Vue keep the broad search above: a ">" inside {...} would cut a tag
+            # short there and hide the handlers after it.
+            for tag in HTML_TAG.finditer(live):
+                for attr in HTML_ATTR.finditer(tag.group(1)):
+                    if HANDLER_NAME.match(attr.group(1)):
+                        bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
         # Template expressions run when the component renders, not only in handlers (Codex on #33,
         # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
         # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments
@@ -2218,11 +2235,23 @@ def _offline_web(text, same_origin, markup, framework=None):
         # in Vue its bound and directive attributes (:src="...", v-if="...", v-bind:title="...").
         if framework in ("svelte", "vue"):
             rest = _markup_mask(text, scripts=True)
-            # Vue interpolates {{ }} only in text nodes; its attribute expressions are read by the
-            # directive reader below (Codex on #33, f79c0d8).
-            scan = _markup_mask(text, scripts=True, tags=True) if framework == "vue" else rest
-            # Vue runs only {{ ... }}; a single brace there is text (Codex on #33, 9fb9707).
-            brace = "{{" if framework == "vue" else "{"
+            scan = rest
+            if framework == "vue":
+                # Vue interpolates {{ }} only in text, so walk left to right: a tag (its quoted
+                # values included) is skipped whole, so {{ }} in an attribute is text (Codex on #33,
+                # f79c0d8), and {{ }} is read to its close by the JS scanner before any "<" inside
+                # it can be taken for a tag ({{ a <b ? fetch(u) : v }}; Codex on #33, 8af81e0).
+                pos, scan = 0, ""   # nothing left for the single-brace loop below
+                while (m := VUE_PARTS.search(rest, pos)):
+                    if m.group(0) == "{{":
+                        end = _scan_code(rest, m.end(), False, True)[1]
+                        bodies.append(rest[m.end():max(m.end(), end - 1)])
+                        pos = max(end, m.end())
+                    else:
+                        pos = m.end()
+            # Svelte's single-brace expressions (Vue's were read above, and in Vue a single brace is
+            # text; Codex on #33, 9fb9707).
+            brace = "{"
             i = scan.find(brace)
             while i >= 0:
                 # A Svelte block tag is not JS: {/if} is skipped whole (its "/" would open a regex
@@ -2231,8 +2260,7 @@ def _offline_web(text, same_origin, markup, framework=None):
                 if close:
                     i = scan.find(brace, close.end())
                     continue
-                start = (i + 2 if framework == "vue"
-                         else re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(scan, i).end())
+                start = re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(scan, i).end()
                 end = _scan_code(scan, start, False, True)[1]
                 bodies.append(scan[start:max(start, end - 1)])
                 i = scan.find(brace, max(end, i + 1))
