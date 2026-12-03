@@ -682,6 +682,15 @@ class OfflinePromise(unittest.TestCase):
                 self.flags(rel, source + "\n", "fetch")
         for stale in ("src/c.jsx", "src/c.tsx"):
             (self.repo / stale).unlink(missing_ok=True)
+        # Codex on #33 (75f06d5): JSX after any keyword that starts an expression.
+        for source in ["export default <p>Don't <button onClick={() => fetch(url)}>Load</button> until it's ready</p>;",
+                       "function* g() { yield <p>Don't <b onClick={() => fetch(u)}>x</b> it's</p>; }",
+                       "async function h() { const x = await <p>Don't {fetch(u)} it's</p>; }",
+                       "switch (k) { case 1: throw <p>Don't {fetch(u)} it's</p>; }"]:
+            with self.subTest(source=source[:30]):
+                (self.repo / "src/c.jsx").unlink(missing_ok=True)
+                self.flags("src/c.jsx", source + "\n", "fetch")
+        (self.repo / "src/c.jsx").unlink()
         self.assertEqual(self.clean("src/c.jsx", "// a <p> note\nconst A = () => <p>fetch(url) is text</p>;\n"), 1)
         import time
         start = time.monotonic()

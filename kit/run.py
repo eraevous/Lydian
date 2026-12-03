@@ -2161,7 +2161,10 @@ def _offline_script(text, same_origin):
     return list(dict.fromkeys(found))
 
 
-JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn))\s*<(?=[A-Za-z_$>])")
+# JSX can start after an operator or bracket, or after any keyword that begins an expression
+# (export default <p>, yield <p>, await <p>, throw <p>; Codex on #33, 75f06d5). One lookbehind
+# per keyword: Python's need a fixed width.
+JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn)|(?<=\bdefault)|(?<=\byield)|(?<=\bawait)|(?<=\bcase)|(?<=\bthrow)|(?<=\btypeof)|(?<=\bvoid)|(?<=\bdelete)|(?<=\bin)|(?<=\bof)|(?<=\belse)|(?<=\bdo))\s*<(?=[A-Za-z_$>])")
 
 
 def _js_lexical_mask(text):
