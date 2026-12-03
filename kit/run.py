@@ -2487,8 +2487,9 @@ MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
 FOREIGN_SELF_CLOSING = (r"(?!<(?:script|style)(?=[\s/>]|$)(?>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)"
                         r"(?:(?<=[\s\"']/)|(?<=<script/)|(?<=<style/))>)")
 # And a CDATA section is text, so a "</script>" inside one doesn't end the element (Codex on #33,
-# 662611f); HTML raw text has no CDATA, so this holds in foreign content only.
-CDATA_BODY = r"(?:<!\[CDATA\[.*?(?:\]\]>|$)|.)*?"
+# 662611f), nor does one inside an XML comment or processing instruction, which are nodes of their
+# own (8a1e4ef); HTML raw text has neither, so this holds in foreign content only.
+CDATA_BODY = r"(?:<!\[CDATA\[.*?(?:\]\]>|$)|<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)|.)*?"
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS_NO_TEXTAREA.pattern.replace(
     "|(<(script|style)", "|" + FOREIGN_SELF_CLOSING + "(<(script|style)", 1).replace(
     r">.*?(?:</\3", ">" + CDATA_BODY + r"(?:</\3", 1))

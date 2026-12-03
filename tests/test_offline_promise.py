@@ -1092,6 +1092,22 @@ class OfflinePromise(unittest.TestCase):
         for stale in ("src/i.svg", "src/i.html", "src/a.js"):
             (self.repo / stale).unlink(missing_ok=True)
 
+    def test_xml_comments_hold_end_tags_in_svg_scripts(self):
+        # Codex on #33 (8a1e4ef): an XML comment or processing instruction in an SVG script is a
+        # node of its own, so a "</script>" inside one doesn't end the script.
+        for rel, source in [("src/i.svg", '<svg xmlns="http://www.w3.org/2000/svg"><script><!-- </script> -->fetch("/api/leak");</script></svg>'),
+                            ("src/i.svg", "<svg><script><?x </script> ?>fetch(u);</script></svg>"),
+                            ("src/i.html", "<svg><script><!-- </script> -->fetch(u);</script></svg>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.svg", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # Clean decoy: in an HTML script a "<!--" is script text, so "</script>" still ends it.
+        for stale in ("src/i.svg", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/i.html", "<script><!-- </script> fetch(u) -->\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
