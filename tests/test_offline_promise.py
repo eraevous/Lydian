@@ -691,13 +691,20 @@ class OfflinePromise(unittest.TestCase):
     def test_many_slashes_and_deep_jsx(self):
         # The JS scanner no longer rebuilds all the code scanned so far at every "/" (many
         # slashes were quadratic), and JSX nested past any real component fails closed quickly.
+        # Measured as growth, not a fixed time, so a slow CI runner doesn't fail it: four times
+        # the input must cost well under the sixteen times a quadratic scan would.
         import time
-        start = time.monotonic()
-        kit.code_only("a/" * 20000 + "x = (a)/(b)/" * 3000, False)
-        self.assertLess(time.monotonic() - start, 3.0)
-        start = time.monotonic()
+        def cost(run):
+            start = time.monotonic()
+            run()
+            return time.monotonic() - start
+        small = cost(lambda: kit.code_only("a/" * 5000 + "x = (a)/(b)/" * 750, False))
+        large = cost(lambda: kit.code_only("a/" * 20000 + "x = (a)/(b)/" * 3000, False))
+        self.assertLess(large, 8 * small + 0.5)
+        small = cost(lambda: kit._offline_web("(<a>{" * 1250 + "}</a>)" * 1250, False, False, None, True))
+        large = cost(lambda: kit._offline_web("(<a>{" * 5000 + "}</a>)" * 5000, False, False, None, True))
+        self.assertLess(large, 8 * small + 0.5)
         found = kit._offline_web("(<a>{" * 5000 + "}</a>)" * 5000, False, False, None, True)
-        self.assertLess(time.monotonic() - start, 3.0)
         self.assertIn("JSX nested too deeply to read (fails closed)", found)
 
     def test_unclosed_markup_stays_linear(self):
