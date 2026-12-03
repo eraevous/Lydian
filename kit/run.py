@@ -865,6 +865,27 @@ def _regex_can_start(code, window=False, ts=False):
         return True
     if stripped.endswith(("++", "--")) and re.search(r"[\w$)\]]\s*(?:\+\+|--)$", stripped):
         return False   # postfix x++ / 2 is division (Codex on #29)
+    if ts and stripped[-1] == ">" and not stripped.endswith("=>"):
+        # The TypeScript reading: a ">" that closes the type argument of "as" or "satisfies"
+        # (n as Exclude<A, B> / 2) ends an expression, so "/" divides (Codex on #33, 337fe11).
+        # The matching "<" is looked for within 512 characters, stopping at ";", "{" or "}".
+        if window and len(stripped) < 768:
+            raise _NeedsMore
+        depth, k, floor = 0, len(stripped) - 1, max(0, len(stripped) - 512)
+        while k >= floor:
+            c = stripped[k]
+            if c == ">":
+                depth += 1
+            elif c == "<":
+                depth -= 1
+                if not depth:
+                    break
+            elif c in ";{}":
+                k = -1
+                break
+            k -= 1
+        if k >= floor and re.search(r"(?<![\w$.])(?:as|satisfies)\s+[\w$.]+\s*$", stripped[:k]):
+            return False
     if ts and stripped[-1] == "!":
         # The TypeScript reading: "n!" after an operand is a non-null assertion, so "/" divides
         # (n! / 2; Codex on #33, 05f0719). Not after a keyword (return !/x/.test(s)).
@@ -2370,7 +2391,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # prefix "!" and a regex, and a return annotation (function f(): T {} /x/) leaves a body a
     # block: when either may occur, the TypeScript reading is added, so neither can hide a call
     # (Codex on #33, 05f0719 and 377f423).
-    if not ts and re.search(r"!\s*/|\)\s*:", text):
+    if not ts and (re.search(r"!\s*/|\)\s*:", text) or (re.search(r">\s*/", text) and re.search(r"\b(?:as|satisfies)\b", text))):
         found += _offline_script(text, same_origin, html, True)
     return list(dict.fromkeys(found))
 

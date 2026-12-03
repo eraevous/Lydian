@@ -1599,6 +1599,19 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.svg", '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script>go()</s:script></s:svg>\n'), 1)
         (self.repo / "src/i.svg").unlink()
 
+    def test_division_after_generic_type_assertion(self):
+        # Codex on #33 (337fe11): in "n as Exclude<number, string> / 2" the ">" closes a type
+        # argument, so the "/" divides; read as an operator, the slashes paired as a regex.
+        for source in ["let n = 8; n as Exclude<number, string> / 2; fetch('/api/leak'); n as Exclude<number, string> / 2;",
+                       "x satisfies Map<string, Array<number>> / 2; fetch(u); y as ns.Box<T> / 2;"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.ts").unlink(missing_ok=True)
+                self.flags("src/a.ts", source + "\n", "fetch")
+        # Must-flag kept: after a comparison ">", a regex still starts.
+        (self.repo / "src/a.ts").unlink()
+        self.flags("src/a.ts", "if (a > /'/.test(s)) fetch(u); /'/;\n", "fetch")
+        (self.repo / "src/a.ts").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
