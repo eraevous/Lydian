@@ -694,6 +694,40 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
 
+    def test_abrupt_and_bogus_comments(self):
+        # Codex on #33 (9e28d35): "<!-->" and "<!--->" are whole empty comments, and a bogus
+        # comment ("<!x", "<?x", "</ ") ends at the first ">", quotes or not, so none can hide the
+        # script after it.
+        for source in ["<!--><script>fetch('/api/leak')</script>",
+                       "<!---><script>fetch(u)</script>",
+                       '<!x "><script>fetch(u)</script>"',
+                       '<?x "><script>fetch(u)</script>"',
+                       '</ "><b onclick=fetch(u)>x</b>"']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        # Clean decoy: a real comment, closed by "-->" or "--!>", still hides what it holds.
+        for source in ["<!-- <script>fetch(u)</script> -->", "<!-- <b onclick=fetch(u)> --!><p>x</p>",
+                       "<!DOCTYPE html><p>x</p>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
+    def test_type_parameters_with_comments(self):
+        # Codex on #33 (9e28d35): a comment between a type parameter and its delimiter still makes
+        # it a type parameter list, not a JSX element that blanks the arrow's body.
+        for source in ["const load = <T /* item */,>(x: T) => fetch(String(x));",
+                       "const load = <T // item\n,>(x: T) => fetch(String(x));",
+                       "const load = <T /* a */ extends U>(x: T) => fetch(String(x));",
+                       "const load = <const /* a */ T,>(x: T) => fetch(String(x));"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.tsx").unlink(missing_ok=True)
+                self.flags("src/a.tsx", source + "\n", "fetch")
+        # Clean decoy: a JSX element's text is still text.
+        (self.repo / "src/a.tsx").unlink()
+        self.assertEqual(self.clean("src/a.tsx", "const a = <p title='x'>fetch(url)</p>;\n"), 1)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

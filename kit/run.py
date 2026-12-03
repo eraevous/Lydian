@@ -2313,18 +2313,53 @@ def _jsx_view(text, lexical=False):
 def _type_parameters(text, name):
     """Whether "<Name" opens TypeScript type parameters (a generic arrow) rather than a JSX
     element: <T,>, <T extends U>, <T = unknown> (Codex on #33, 2367ade), and <const T,>. None of
-    these can start JSX, and reading one as an element would blank the code after it."""
-    if re.compile(r"\s*(?:,|=|extends\b)").match(text, name.end()):
+    these can start JSX, and reading one as an element would blank the code after it. Comments
+    may stand anywhere whitespace may (<T /* item */,>; Codex on #33, 9e28d35); one not closed
+    within a short window counts as type parameters, the reading that blanks nothing."""
+    i = _skip_trivia(text, name.end())
+    if i is None or re.compile(r",|=|extends\b").match(text, i):
         return True
-    return name.group(0) == "<const" and bool(
-        re.compile(r"\s+[A-Za-z_$][\w$]*\s*(?:,|=|extends\b|>)").match(text, name.end()))
+    if name.group(0) != "<const" or i == name.end():
+        return False
+    param = re.compile(r"[A-Za-z_$][\w$]*").match(text, i)
+    if not param:
+        return False
+    i = _skip_trivia(text, param.end())
+    return i is None or bool(re.compile(r",|=|extends\b|>").match(text, i))
+
+
+JS_LINE_END = re.compile(r"[\n\r\u2028\u2029]")
+
+
+def _skip_trivia(text, i, window=4096):
+    """The index after whitespace and JS comments from i, or None when a comment isn't closed
+    within the window (kept short so many "<T /*" stay linear)."""
+    end = min(len(text), i + window)
+    while i < end:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("/*", i):
+            close = text.find("*/", i + 2, end)
+            if close < 0:
+                return None
+            i = close + 2
+        elif text.startswith("//", i):
+            line = JS_LINE_END.search(text, i, end)
+            if not line:
+                return None
+            i = line.end()
+        else:
+            return i
+    return None if i < len(text) else i
 
 
 # An end tag ends a raw-text element at "</name" followed by whitespace, "/" or ">", and runs to
 # its ">" (</script data-x>, </script/>; Codex on #33, 28c4a20), as the browser reads it.
+# A comment may be empty and closed at once ("<!-->", "<!--->"), and a bogus comment ("<!x",
+# "<?x", "</ " then no letter) ends at the first ">", quotes or not (Codex on #33, 9e28d35).
 # A start tag's name likewise ends only at whitespace, "/" or ">": <style-guide> is a custom
 # element, not a <style> that runs to the end of the file (Codex on #33, bf99047).
-MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\s/>])[^>]*>?|$))"
+MARKUP_PARTS = re.compile(r"(?is)(<!--(?:-?>|.*?(?:--!?>|$))|<[!?][^>]*>?|</(?![A-Za-z])[^>]*>?)|(<(script|style)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\s/>])[^>]*>?|$))"
                           r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
 SCRIPT_ELEMENT = re.compile(r"(?is)<script(?=[\s/>]|$)((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script(?=[\s/>])[^>]*>?|$)|$)")
