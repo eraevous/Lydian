@@ -1433,6 +1433,19 @@ class OfflinePromise(unittest.TestCase):
         for stale in ("src/c.vue", "src/c.svelte"):
             (self.repo / stale).unlink(missing_ok=True)
 
+    def test_private_names_are_not_keywords(self):
+        # Codex on #33 (1fb7e79): this.#if() is a private method call, not a control header, and
+        # this.#return a private field, so the "/" after either divides.
+        for source in ["class C { #if(){return 8;} run(){this.#if() / 2; fetch('/api/leak'); this.#if() / 2;} } new C().run();",
+                       "class D { #return = 8; run(){ this.#return / 2; fetch(u); this.#return / 2; } }"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Must-flag kept: a real if header before a regex body.
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.js", "if (a) /'/.test(s); fetch(u); /'/;\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

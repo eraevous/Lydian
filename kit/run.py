@@ -997,10 +997,11 @@ def _regex_can_start(code, window=False, ts=False):
                             raise _NeedsMore
                         if prior and prior.group(0) == "for":
                             word, j = "for", prior.start()
-                    # After a dot the word is a method (obj.if() / 2 divides; 5729e2f).
+                    # After a dot the word is a method (obj.if() / 2 divides; 5729e2f), and after
+                    # "#" a private one (this.#if() / 2; Codex on #33, 1fb7e79).
                     while j and head[j - 1].isspace():
                         j -= 1
-                    return word in ("if", "while", "for", "with") and not (j and head[j - 1] == ".")
+                    return word in ("if", "while", "for", "with") and not (j and head[j - 1] in ".#")
         if window:
             raise _NeedsMore
         return False
@@ -1009,11 +1010,12 @@ def _regex_can_start(code, window=False, ts=False):
         raise _NeedsMore   # the word may continue before the window
     if not word:
         return False
-    # After a dot the word is a property name (obj.return / 2), not a keyword (Codex on #29).
+    # After a dot the word is a property name (obj.return / 2), not a keyword (Codex on #29), and
+    # after "#" a private name (this.#return / 2; Codex on #33, 1fb7e79).
     j = word.start()
     while j and stripped[j - 1].isspace():
         j -= 1
-    if not (j and stripped[j - 1] == ".") and word.group(0) in REGEX_KEYWORDS + REGEX_STATEMENT_KEYWORDS:
+    if not (j and stripped[j - 1] in ".#") and word.group(0) in REGEX_KEYWORDS + REGEX_STATEMENT_KEYWORDS:
         return True
     # The label of "break outer" or "continue outer" ends the statement, so a "/" after it (on the
     # next line, by automatic semicolon insertion) starts a regex (Codex on #33, 1a18208).
