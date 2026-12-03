@@ -2656,6 +2656,11 @@ assert MARKUP_PARTS_HTML.groups == MARKUP_PARTS.groups and "plaintext" in MARKUP
 JS_URL_ATTRS = {"href", "xlink:href", "src", "action", "formaction", "data", "to", "from", "values", "by"}
 
 
+# Elements whose URL is loaded as an image, media or a stylesheet: an SVG or HTML data: document
+# there is never run as a document.
+IMAGE_ELEMENTS = {"img", "image", "source", "picture", "video", "audio", "track", "input", "link", "use", "feimage"}
+
+
 def _script_type_runs(attrs):
     """Whether a <script> with these (name, value) attributes runs: no type, an empty one, a
     JavaScript MIME type (parameters dropped, case folded) or "module"; any other is a data block."""
@@ -3189,7 +3194,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # in an attribute followed as a URL: in title or data-* it is text (Codex on #33,
                 # 839cda8).
                 value = next((v for v in attr.groups()[1:] if v is not None), None)
-                doc = _data_url_document(value) if value and attr.group(1).lower() in JS_URL_ATTRS else None
+                # An element that loads its URL as an image or a stylesheet never runs the
+                # document's scripts (Codex on #33, 522f728).
+                loads = not (TAG_NAME.match(tag.group(0)).group(2).lower().split(":")[-1] in IMAGE_ELEMENTS
+                             and attr.group(1).lower() in ("src", "href", "xlink:href"))
+                doc = (_data_url_document(value) if value and loads and attr.group(1).lower() in JS_URL_ATTRS
+                       else None)
                 if doc is not None:
                     if depth >= 3:
                         found.append("data: URL nested too deeply to read (fails closed)")

@@ -1625,6 +1625,25 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.html", '<iframe src="data:application/xhtml+xml,' + quote('<html xmlns="http://www.w3.org/1999/xhtml"><script>go()</script></html>') + '"></iframe>\n'), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_image_data_documents_do_not_run(self):
+        # Codex on #33 (522f728): an SVG loaded as an image (img, picture source, SVG image or use,
+        # video poster) never runs its scripts; frames, objects and embeds still do.
+        from urllib.parse import quote
+        svg = quote('<svg xmlns="http://www.w3.org/2000/svg"><script>fetch(url)</script></svg>')
+        for source in [f'<img src="data:image/svg+xml,{svg}">', f'<picture><source src="data:image/svg+xml,{svg}"></picture>',
+                       f'<svg><image href="data:image/svg+xml,{svg}"/><use href="data:image/svg+xml,{svg}#a"/></svg>',
+                       f'<link rel="icon" href="data:image/svg+xml,{svg}">', f'<input type="image" src="data:image/svg+xml,{svg}">']:
+            with self.subTest(source=source[:40]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        for source in [f'<iframe src="data:image/svg+xml,{svg}"></iframe>', f'<object data="data:image/svg+xml,{svg}"></object>',
+                       f'<embed src="data:image/svg+xml,{svg}">',
+                       f'<form><input type="submit" formaction="data:text/html,{quote("<script>fetch(u)</script>")}"></form>']:
+            with self.subTest(source=source[:40]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
