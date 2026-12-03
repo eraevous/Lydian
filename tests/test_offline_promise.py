@@ -1464,6 +1464,47 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "store.fetch(u); cache.global.fetch(u);\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_javascript_urls_only_in_url_attributes(self):
+        # Codex on #33 (aff43fa): a javascript: URL runs only where the attribute is followed as a
+        # URL; in title or data-* it is text.
+        for rel, source in [("src/i.html", '<p title="javascript:fetch(url)">Example</p>'),
+                            ("src/i.html", "<div data-href='javascript:fetch(u)'>x</div>"),
+                            ("src/c.vue", '<template><p title="javascript:fetch(url)">x</p></template>'),
+                            ("src/c.svelte", '<p title="javascript:fetch(url)">x</p>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for rel, source in [("src/i.html", '<form action="javascript:fetch(u)"></form>'),
+                            ("src/i.html", '<button formaction="javascript:fetch(u)">x</button>'),
+                            ("src/i.html", '<iframe src="javascript:fetch(u)"></iframe>'),
+                            ("src/i.html", '<svg><a xlink:href="javascript:fetch(u)">x</a><set attributeName="href" to="javascript:fetch(u)"/></svg>'),
+                            ("src/c.vue", '<template><a href="javascript:fetch(u)">x</a></template>'),
+                            ("src/c.svelte", '<a title={a > b} href="javascript:fetch(u)">x</a>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+            (self.repo / stale).unlink(missing_ok=True)
+
+    def test_data_block_script_sources_do_not_run(self):
+        # Codex on #33 (aff43fa): a <script> whose type is not JavaScript is a data block, so the
+        # browser ignores its src, data: URL or not.
+        for source in ['<script type="application/json" src="data:text/javascript,fetch(url)"></script>',
+                       '<svg><script type="text/plain" href="data:text/javascript,fetch(u)"/></svg>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        # Must-flag: no type, a JavaScript type, and module still run their data: source.
+        for source in ['<script src="data:text/javascript,fetch(url)"></script>',
+                       '<script type="text/javascript; charset=utf-8" src="data:,fetch(u)"></script>',
+                       '<script type=module src="data:text/javascript,fetch(u)"></script>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

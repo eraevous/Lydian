@@ -2617,6 +2617,19 @@ MARKUP_PARTS_HTML = re.compile(MARKUP_PARTS.pattern.replace(
     "|(" + "|".join(rf"<{name}(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</{name}(?=[\t\n\f\r />])[^>]*>?|$)"
                     for name in TEXT_ONLY) + r"|<plaintext(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*)"), re.I | re.S)
 assert MARKUP_PARTS_HTML.groups == MARKUP_PARTS.groups and "plaintext" in MARKUP_PARTS_HTML.pattern
+# Attributes the browser follows as a URL, where a javascript: URL runs (Codex on #33, aff43fa):
+# links and their SVG xlink form, frame and embedded sources, form targets, object data, and the
+# SVG animation values that can set an href. Elsewhere (title, data-*) the same value is text.
+JS_URL_ATTRS = {"href", "xlink:href", "src", "action", "formaction", "data", "to", "from", "values", "by"}
+
+
+def _script_type_runs(attrs):
+    """Whether a <script> with these (name, value) attributes runs: no type, an empty one, a
+    JavaScript MIME type (parameters dropped, case folded) or "module"; any other is a data block."""
+    kind = next((value for name, value in attrs if name == "type"), "")
+    return _html_unescape(kind).split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES
+
+
 JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
             "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
             "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
@@ -2942,9 +2955,13 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             for m in _markup_parts(live, textarea, expr, inside):
                 name = m.group(5) and TAG_NAME.match(m.group(5))
                 if name and not name.group(1) and name.group(2).lower() == "script":
-                    # A self-closing SVG <script href="data:..."/> has no body, but its source runs.
-                    for attr in HTML_ATTR.finditer(m.group(5), name.end()):
-                        script_source(attr.group(1).lower(), next((v for v in attr.groups()[1:] if v is not None), ""))
+                    # A self-closing SVG <script href="data:..."/> has no body, but its source runs,
+                    # unless its type makes it a data block (Codex on #33, aff43fa).
+                    tag_attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
+                                 for a in HTML_ATTR.finditer(m.group(5), name.end())]
+                    if framework or _script_type_runs(tag_attrs):
+                        for attr_name, value in tag_attrs:
+                            script_source(attr_name, value)
                 if not (m.group(2) and m.group(3).lower() == "script"):
                     continue
                 # Inside SVG or MathML (and in an .svg file) the parser decodes a script's text:
@@ -2955,20 +2972,28 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                           SCRIPT_ELEMENT.match(m.group(2)) if framework else _html_script(m.group(2)))
                 attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
                          for a in HTML_ATTR.finditer(script.group(1))]
-                # A script's source that is a data: URL runs the URL's payload, whatever its
-                # type (Codex on #33, 04ccd92): src in HTML, href or xlink:href in SVG.
-                for name, value in attrs:
-                    script_source(name, value)
+                # A script's source that is a data: URL runs the URL's payload, whatever the URL's
+                # own MIME type (Codex on #33, 04ccd92): src in HTML, href or xlink:href in SVG. The
+                # element's type still decides: a data block's source never runs (aff43fa).
+                if framework or _script_type_runs(attrs):
+                    for name, value in attrs:
+                        script_source(name, value)
                 if textarea == "html" and not inside[-1] and any(name == "src" for name, _ in attrs):
                     continue
                 scripts.append((script, foreign))
             if framework:
-                # javascript: URLs, read broadly as the framework handlers are (a ">" inside {...}
-                # would cut a tag short), and before v-pre blanking: a v-pre element's attributes
-                # are static, so its href still runs.
-                bodies += [found for value in re.findall(
-                    r"(?is)=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>][^\t\n\f\r >]*))", live)
-                    for found in [_javascript_url(next((v for v in value if v), ""))] if found]
+                # javascript: URLs in URL attributes of tags (Codex on #33, aff43fa), read before
+                # v-pre blanking: a v-pre element's attributes are static, so its href still runs.
+                # Tags are found with script and style bodies blanked, and in Svelte {...}
+                # expressions too, so a ">" in one can't cut a tag short; values come from live.
+                urls = _markup_mask(text, bodies=True, rcdata=plain, textarea=textarea, expressions=expr)
+                urls = _svelte_braces_blanked(urls) if framework == "svelte" else urls
+                for tag in HTML_TAG.finditer(urls):
+                    for attr in HTML_ATTR.finditer(urls, tag.start(1), tag.end(1)):
+                        if attr.group(1).lower() in JS_URL_ATTRS:
+                            value = next((live[attr.start(k):attr.end(k)] for k in (2, 3, 4) if attr.start(k) >= 0), "")
+                            if (found := _javascript_url(value)):
+                                bodies.append(found)
             if framework == "vue":
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
                 # elements were taken above, so a v-pre span can't hide one.
@@ -3015,7 +3040,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     for attr in HTML_ATTR.finditer(tag.group(1)):
                         if HANDLER_NAME.match(attr.group(1)):
                             bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
-                        elif (payload := _javascript_url(next((v for v in attr.groups()[1:] if v), ""))):
+                        elif attr.group(1).lower() in JS_URL_ATTRS and (
+                                payload := _javascript_url(next((v for v in attr.groups()[1:] if v), ""))):
                             bodies.append(payload)
             # Template expressions run when the component renders, not only in handlers (Codex on #33,
             # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
