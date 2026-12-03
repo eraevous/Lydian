@@ -913,6 +913,20 @@ def _regex_can_start(code, window=False):
                                 raise _NeedsMore
                             if not lead or lead[-1] in ";})":
                                 return True
+                            if lead[-1] == "{":
+                                # A label first in a block: the brace
+                                # opens a statement block, not an object.
+                                prev = lead[:-1].rstrip()
+                                if window and len(prev) < 256:
+                                    raise _NeedsMore
+                                if not prev or prev[-1] in ";{})":
+                                    return True
+                                if prev.endswith("=>"):
+                                    return True
+                                kw = _trailing_word(prev)
+                                if kw and kw.group(0) in (
+                                        "else", "do", "try", "finally"):
+                                    return True
                     word = _trailing_word(before)
                     if window and word and word.start() < 256:
                         raise _NeedsMore

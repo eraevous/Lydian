@@ -1144,6 +1144,24 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/a.js", source + "\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_labelled_block_first_in_a_block(self):
+        # Codex on #33 (1e0f8c3): a label that opens a function body or a statement block starts a
+        # labelled statement, so the "/" after its block starts a regex.
+        for source in ["function run(){ label: {} /'/.test('x'); fetch('/api/leak'); /'/.test('x'); } run();",
+                       "if (a) { b: {} /'/; fetch(u); /'/; }",
+                       "const f = () => { c: {} /'/; fetch(u); /'/; };",
+                       "{ d: {} /'/; fetch(u); /'/; }",
+                       "try { e: {} /'/; fetch(u); /'/; } finally {}"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoys: object literals after "=", "(" and "return" keep division.
+        for source in ["const o = { a: {} / 2 / 1 };", "f({ a: {} / 2 / 1 });", "function g(){ return { a: {} / 2 / 1 }; }"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source + "\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
