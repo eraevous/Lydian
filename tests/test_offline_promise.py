@@ -598,6 +598,30 @@ class OfflinePromise(unittest.TestCase):
         kit._meta_refresh_urls('<meta http-equiv=refresh content="' + "1" * 50000 + 'x' + " " * 50000 + '">')
         self.assertLess(time.monotonic() - start, 0.5)
 
+    def test_script_tags_in_values_and_jsx_text(self):
+        # Codex on #33 (59fd21c): "<script>" inside another tag's attribute value is no element, and
+        # JSX text in a .jsx/.tsx file is text.
+        for rel, source in [("src/i.html", '<div title="<script>fetch(url)</script>">x</div>'),
+                            ("src/c.jsx", "const App = () => <p>fetch(url)</p>;"),
+                            ("src/c.tsx", "export const A = () => <p>new WebSocket(u) and fetch(x)</p>;")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.jsx", "src/c.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.html", "src/c.jsx", "src/c.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Still found: a real script after such a value; a JSX expression; code after a TS generic
+        # arrow in .tsx (<T,> and <T extends U> are type parameters, not tags).
+        for rel, source in [("src/i.html", '<div title="<script>">x</div><script>fetch(u)</script>'),
+                            ("src/c.jsx", "const App = () => <p>{fetch(url)}</p>;"),
+                            ("src/c.tsx", "const f = <T,>(x: T) => fetch(x);"),
+                            ("src/c.tsx", "const g = <T extends object>(x: T) => fetch(x);"),
+                            ("src/c.tsx", "const h = (<T,>(x: T) => x);\nfetch(u);")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.jsx", "src/c.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+
     def test_unclosed_markup_stays_linear(self):
         # A file of unclosed opening tags is read in linear time (each "<script type=" was
         # rescanned to the end of the file before).

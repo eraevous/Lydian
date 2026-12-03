@@ -2137,7 +2137,9 @@ def _jsx_view(text):
                     j, depth, mode = j + 2, depth + 1, "children"
                     continue
                 name = re.compile(r"<[A-Za-z_$][\w.$:-]*").match(text, j)
-                if not name:
+                # <T,> and <T extends U> open TypeScript type parameters (a generic arrow), not
+                # an element: reading them as one would blank the code after them.
+                if not name or (not depth and re.compile(r"\s*(?:,|extends\b)").match(text, name.end())):
                     break
                 j, mode = name.end(), "attrs"
             elif mode == "attrs":
@@ -2180,6 +2182,11 @@ MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"
                           r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea\s*>|$))"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
 SCRIPT_ELEMENT = re.compile(r"(?is)<script\b((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script\s*>|$)|$)")
+# The same parts with no textarea branch (a never-matching group keeps the numbering): where
+# <textarea> is an ordinary element (inline SVG or MathML, an .svg file), its children parse.
+MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
+    r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea\s*>|$))", "|((?!))"))
+assert MARKUP_PARTS_NO_TEXTAREA.groups == MARKUP_PARTS.groups and "textarea" not in MARKUP_PARTS_NO_TEXTAREA.pattern
 JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
             "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
             "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
@@ -2192,7 +2199,7 @@ HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 
 
-def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False):
+def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, textarea=True):
     """The markup with HTML comments blanked (line breaks kept), read left to right so a "<!--"
     inside a <script> or <style> element or a quoted attribute value opens nothing: those are
     consumed whole first (Codex on #33, f79c0d8). With scripts, <script> and <style> elements are
@@ -2202,14 +2209,18 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False):
     set, a <textarea> element is kept whole as it is."""
     def blank(m):
         if (bodies and m.group(2) and not scripts) or (rcdata and m.group(4)):
+            # Only the contents: the opening tag stays readable, and the closing tag stays so the
+            # element still ends where it did.
             head = re.match(r"(?is)<(?:script|style|textarea)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
-            return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):])
+            tail = re.search(r"(?is)</(?:script|style|textarea)\s*>$", m.group(0))
+            end = len(m.group(0)) - (len(tail.group(0)) if tail else 0)
+            return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):max(len(head), end)]) + m.group(0)[max(len(head), end):]
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
         return m.group(0) if keep else re.sub(r"[^\n]", " ", m.group(0))
-    return MARKUP_PARTS.sub(blank, text)
+    return (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).sub(blank, text)
 
 
-def _offline_web(text, same_origin, markup, framework=None):
+def _offline_web(text, same_origin, markup, framework=None, jsx=False):
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
@@ -2218,7 +2229,10 @@ def _offline_web(text, same_origin, markup, framework=None):
         # <textarea> holds text only in plain HTML: in inline SVG or MathML, and in an .svg file,
         # it is an ordinary element whose children parse (and a <script> there runs).
         plain = framework is None and not re.search(r"(?i)<(?:svg|math)\b|^\s*<\?xml", text)
-        live = _markup_mask(text, rcdata=plain)
+        # Svelte and Vue parse a textarea's contents themselves (expressions included), so it is
+        # kept whole there; only inline SVG or MathML, or an .svg file, makes it an ordinary element.
+        textarea = plain or bool(framework)
+        live = _markup_mask(text, rcdata=plain, textarea=textarea)
         # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
         # (<script data-note=">">; Codex on #33, 781ce81).
         # In HTML and SVG, a <script> whose type isn't JavaScript or "module" is a data block and never runs
@@ -2227,7 +2241,12 @@ def _offline_web(text, same_origin, markup, framework=None):
         bodies = []
         # The opening tag's attributes are read atomically and an unclosed tag runs to the end,
         # so a file of unclosed "<script type=" stays linear (each one rescanned to the end before).
-        for script in SCRIPT_ELEMENT.finditer(live):
+        # Scripts are found by walking markup tokens, so "<script" inside another tag's quoted
+        # value is skipped with that tag (<div title="<script>...">; Codex on #33, 59fd21c).
+        parts = MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA
+        scripts = (SCRIPT_ELEMENT.match(m.group(2)) for m in parts.finditer(live)
+                   if m.group(2) and m.group(3).lower() == "script")
+        for script in scripts:
             kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                          if attr.group(1).lower() == "type"), None)
             kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
@@ -2253,7 +2272,7 @@ def _offline_web(text, same_origin, markup, framework=None):
             # short there and hide the handlers after it.
             # Script and style contents are raw text, not markup: a tag spelled inside a string
             # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
-            for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain)):
+            for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
                 for attr in HTML_ATTR.finditer(tag.group(1)):
                     if HANDLER_NAME.match(attr.group(1)):
                         bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
@@ -2303,7 +2322,12 @@ def _offline_web(text, same_origin, markup, framework=None):
         # JSX text isn't JS: its apostrophes (Don't ... it's) would pair up as a string and hide the
         # {...} between them. A second reading blanks JSX text first; its findings are added, so a
         # misread (a TS cast taken for a tag) can only add, never hide (Codex on #33, 854114a).
-        found += [api for api in _offline_script(_jsx_view(text), same_origin) if api not in found]
+        # In a .jsx or .tsx file JSX is the grammar, so only that reading counts: its text is text
+        # (<p>fetch(url)</p>; Codex on #33, 59fd21c). Elsewhere both readings are kept.
+        if jsx:
+            found = _offline_script(_jsx_view(text), same_origin)
+        else:
+            found += [api for api in _offline_script(_jsx_view(text), same_origin) if api not in found]
     if markup:
         found += _meta_refresh_urls(text)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
@@ -2491,7 +2515,8 @@ def offline_promise(root, config, policy):
         elif lower.endswith(OFFLINE_JS_EXT) or lower.endswith(OFFLINE_MARKUP_EXT):
             found = _offline_web(path.read_text(encoding="utf-8", errors="replace"), same_origin,
                                  lower.endswith(OFFLINE_MARKUP_EXT),
-                                 next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None))
+                                 next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None),
+                                 lower.endswith((".jsx", ".tsx")))
         elif lower.endswith(OFFLINE_CSS_EXT):
             text = path.read_text(encoding="utf-8", errors="replace")
             found = _absolute_urls(text)
