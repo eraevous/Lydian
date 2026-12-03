@@ -630,6 +630,33 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
 
+    def test_srcdoc_escaped_callees_and_vue_dynamic_arguments(self):
+        # Codex security review on #33 (2367ade).
+        for rel, source, what in [("src/i.html", "<iframe srcdoc=\"<script>fetch('https://evil/x')</script>\"></iframe>", "fetch"),
+                                  ("src/i.html", "<iframe srcdoc='&lt;script&gt;fetch(u)&lt;/script&gt;'></iframe>", "fetch"),
+                                  ("src/i.html", "<iframe srcdoc=\"<iframe srcdoc='<b onclick=fetch(u)>x</b>'></iframe>\"></iframe>", "fetch"),
+                                  ("src/app.js", "f\\u0065tch('https://evil/x');", "escaped identifier"),
+                                  ("src/app.ts", "fetch!('https://evil/x');", "fetch"),
+                                  ("src/app.ts", "fetch<Response>('https://evil/x');", "fetch"),
+                                  ("src/app.ts", "(fetch as any)('https://evil/x');", "fetch"),
+                                  ("src/app.js", "const f = window.fetch; f(u);", "fetch"),
+                                  ("src/c.vue", '<template><div :[fetch(url)]="value"></div></template>', "fetch"),
+                                  ("src/c.vue", '<template><div v-bind:[fetch(u)]="v" @[new WebSocket(u)]="h"></div></template>', "fetch")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/app.js", "src/app.ts", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+        for stale in ("src/i.html", "src/app.js", "src/app.ts", "src/c.vue"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Still clean: srcdoc text, other names containing "fetch", a method named fetch on an object.
+        for rel, source in [("src/i.html", "<iframe srcdoc=\"<p>fetch(u) is text</p>\"></iframe>"),
+                            ("src/app.js", "const fetchData = cache.fetch(key); refetch();"),
+                            ("src/c.vue", '<template><div :[attrName]="value"></div></template>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/app.js", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+
     def test_many_slashes_and_deep_jsx(self):
         # The JS scanner no longer rebuilds all the code scanned so far at every "/" (many
         # slashes were quadratic), and JSX nested past any real component fails closed quickly.

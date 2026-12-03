@@ -2119,6 +2119,7 @@ def _offline_script(text, same_origin):
     code = code_only(text, False)
     found = []
     literals = None
+    approved = set()
     # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
     for m in re.finditer(r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
@@ -2137,8 +2138,19 @@ def _offline_script(text, same_origin):
                                   or (safe and not safe.search(v))
                                   for v in values) \
                     and not (safe and _replaces_value(code, m.end())):
+                approved.add(m.start())
                 continue
         found.append("fetch")
+    # Any other reference to fetch is network use too, called or not: fetch!(u), fetch<T>(u),
+    # (fetch as any)(u), const f = window.fetch (Codex security review on #33, 2367ade). Only a
+    # same-origin call approved above passes.
+    if any(r.start() not in approved for r in re.finditer(
+            r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch(?![\w$])", code)):
+        found.append("fetch")
+    # An escaped identifier (f\u0065tch) names whatever it spells: fail closed rather than decode
+    # (Codex security review on #33, 2367ade). Strings, comments and regexes are already gone.
+    if re.search(r"\\u(?:[0-9A-Fa-f]{4}|\{)", code):
+        found.append("escaped identifier (fails closed)")
     # (fetch)(...) and (globalThis.fetch)(...): grouping leaves a direct call (Codex security review
     # on #33). Always flagged, same_origin_fetch or not.
     if re.search(r"\(\s*(?:(?:window|self|globalThis)\s*\??\.\s*)?fetch\s*\)\s*(?:\?\.\s*)?\(", code):
@@ -2146,7 +2158,7 @@ def _offline_script(text, same_origin):
     for api in OFFLINE_JS_APIS:
         if re.search(r"(?<![\w$])" + api + r"(?![\w$])", code):
             found.append(api)
-    return found
+    return list(dict.fromkeys(found))
 
 
 JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn))\s*<(?=[A-Za-z_$>])")
@@ -2282,7 +2294,7 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
     return (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).sub(blank, text)
 
 
-def _offline_web(text, same_origin, markup, framework=None, jsx=False):
+def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
@@ -2375,6 +2387,10 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False):
                 bodies.append(scan[start:max(start, end - 1)])
                 i = scan.find(brace, max(end, i + 1))
             if framework == "vue":
+                # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
+                # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
+                bodies += [_html_unescape(arg) for arg in
+                           re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
                 bodies += [tuple(_html_unescape(v) for v in found) for found in
                            re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
@@ -2397,6 +2413,18 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False):
                 found += [api for api in _offline_script(view, same_origin) if api not in found]
     if markup:
         found += _meta_refresh_urls(text)
+        # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
+        # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
+        for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
+            if not re.match(r"(?i)<iframe\b", tag.group(0)):
+                continue
+            for attr in HTML_ATTR.finditer(tag.group(1)):
+                if attr.group(1).lower() == "srcdoc":
+                    doc = _html_unescape(next((v for v in attr.groups()[1:] if v is not None), ""))
+                    if depth >= 3:
+                        found.append("srcdoc nested too deeply to read (fails closed)")
+                    elif doc:
+                        found += _offline_web(doc, same_origin, True, None, False, depth + 1)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     return found + _absolute_urls(text)
