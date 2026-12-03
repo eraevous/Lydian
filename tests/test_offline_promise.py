@@ -1367,6 +1367,23 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/c.vue", source + "\n", "fetch")
         (self.repo / "src/c.vue").unlink()
 
+    def test_regex_after_case_clause_block(self):
+        # Codex on #33 (dfd4507): a block right after a case (or default) clause is a statement
+        # block, so the "/" after it starts a regex.
+        for source in ["switch (1) { case 1: {} /'/.test('x'); fetch('/api/leak'); /'/.test('x'); }",
+                       "switch (s) { case 'a': case b.c: {} /'/; fetch(u); /'/; }",
+                       "switch (s) { default: {} /'/; fetch(u); /'/; }"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoys: an object literal after a ternary's ":" (also inside a case expression)
+        # still divides.
+        for source in ["const v = c ? 1 : {} / 2 / 1;", "switch (s) { case c ? 1 : {} / 2 / 1: break; }"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source + "\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

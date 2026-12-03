@@ -849,6 +849,9 @@ class _NeedsMore(Exception):
     """A bracket match ran past (or too close to) the start of the window: retry on all of it."""
 
 
+CASE_CLAUSE = re.compile(r"(?:^|(?<=[;{}:]))\s*case\b([^;{}]*):$")
+
+
 def _regex_can_start(code, window=False, ts=False):
     """True when a "/" after `code` begins a JS regex literal rather than a division: after an
     operator, an opening bracket, a comma or semicolon, a keyword, or at the start. With window,
@@ -928,6 +931,16 @@ def _regex_can_start(code, window=False, ts=False):
                     # "}", ")" or at the start. After "{" or "," it is more likely an object
                     # property, so it stays division (Codex security review on #33, 00994de).
                     if before.endswith(":"):
+                        # A case clause's block is a statement too (case 1: {} /re/; Codex on #33,
+                        # dfd4507), unless a "?" makes the ":" a ternary's.
+                        clause = CASE_CLAUSE.search(before, max(0, before.rfind("case", 0, len(before)) - 1))
+                        if clause:
+                            if window and clause.start() < 256:
+                                raise _NeedsMore
+                            if "?" not in clause.group(1):
+                                return True
+                        elif window and max(before.rfind(c) for c in ";{}") < 256:
+                            raise _NeedsMore   # a case clause may start before the window
                         label = _trailing_word(before[:-1].rstrip())
                         if label:
                             lead = before[:label.start()].rstrip()
