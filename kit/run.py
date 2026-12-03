@@ -12,6 +12,7 @@ as they are; they don't describe where the kit runs.
 """
 import argparse
 import ast
+import base64
 import glob
 import hashlib
 import html
@@ -2783,9 +2784,21 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
         # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
         for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
-            if not re.match(r"(?i)<iframe(?=[\s/>]|$)", tag.group(0)):
-                continue
             for attr in HTML_ATTR.finditer(tag.group(1)):
+                # A data: URL holding an HTML, XML or SVG document (<iframe src>, <object data>,
+                # <embed src>) is loaded and run like srcdoc (Codex security review on #33,
+                # 58676c3): decoded and read as markup the same way. Any element counts.
+                value = next((v for v in attr.groups()[1:] if v is not None), None)
+                doc = value and _data_url_document(value)
+                if doc is not None:
+                    if depth >= 3:
+                        found.append("data: URL nested too deeply to read (fails closed)")
+                    elif isinstance(doc, str):
+                        found += _offline_web(doc, same_origin, True, None, False, depth + 1)
+                    else:
+                        found.append(doc[0])
+                if not re.match(r"(?i)<iframe(?=[\s/>]|$)", tag.group(0)):
+                    continue
                 if attr.group(1).lower() == "srcdoc":
                     doc = _html_unescape(next((v for v in attr.groups()[1:] if v is not None), ""))
                     if depth >= 3:
@@ -2795,6 +2808,33 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     return found + _absolute_urls(text)
+
+
+DATA_URL_DOCUMENT_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
+
+
+def _data_url_document(value):
+    """The document a data: URL attribute value holds, when its type is HTML, XML or SVG: the
+    value is decoded once, tabs and line breaks dropped and edge spaces and controls stripped as
+    the URL parser does, then the body base64- or percent-decoded. None for any other value. A body
+    that can't be decoded, or decodes past 2 MB, is returned as a one-item tuple naming the
+    failure, so it fails closed."""
+    url = re.sub(r"[\t\n\r]", "", _html_unescape(value)).strip(URL_STRIP)
+    head = re.match(r"(?i)data:([^,]*),", url)
+    if not head:
+        return None
+    params = [p.strip(" \t\n\f\r").lower() for p in head.group(1).split(";")]
+    if params[0] not in DATA_URL_DOCUMENT_TYPES:
+        return None
+    body = urllib.parse.unquote_to_bytes(url[head.end():])
+    if "base64" in params[1:]:
+        try:
+            body = base64.b64decode(re.sub(rb"[\t\n\f\r ]", b"", body) + b"==", validate=False)
+        except ValueError:
+            return ("data: URL document not decodable (fails closed)",)
+    if len(body) > 2 * 1024 * 1024:
+        return ("data: URL document too large to read (fails closed)",)
+    return body.decode("utf-8", "replace")
 
 
 def _import_map_urls(text):

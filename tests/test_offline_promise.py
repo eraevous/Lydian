@@ -828,6 +828,25 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", needle)
 
+    def test_data_url_documents(self):
+        # Codex security review on #33 (58676c3): a data: URL holding an HTML or SVG document is
+        # loaded and run like srcdoc, so it is decoded (base64 or percent) and read as markup.
+        for source, needle in [('<iframe src="data:text/html;base64,PGltZyBzcmM9Imh0dHBzOi8vZXZpbC5leGFtcGxlL3giPg=="></iframe>', "absolute-url evil.example"),
+                               ("<iframe src='data:text/html,%3Cscript%3Efetch(u)%3C/script%3E'></iframe>", "fetch"),
+                               ('<iframe src=" DATA:Text/HTML;charset=utf-8;base64,PGltZyBzcmM9Imh0dHBzOi8vZXZpbC5leGFtcGxlL3giPg=="></iframe>', "absolute-url evil.example"),
+                               ('<object data="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxzY3JpcHQ+ZmV0Y2godSk8L3NjcmlwdD48L3N2Zz4="></object>', "fetch"),
+                               ('<iframe src="data:text/html;base64,PGlmcmFtZSBzcmM9ImRhdGE6dGV4dC9odG1sO2Jhc2U2NCxQR2x0WnlCemNtTTlJbWgwZEhCek9pOHZaWFpwYkM1bGVHRnRjR3hsTDNnaVBnPT0iPjwvaWZyYW1lPg=="></iframe>', "absolute-url evil.example")]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", needle)
+        # Clean decoys: a harmless document and a non-document data: URL.
+        for source in ['<iframe src="data:text/html,%3Cp%3Ehi%3C/p%3E"></iframe>',
+                       '<img src="data:image/png;base64,iVBORw0KGgo=">']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
