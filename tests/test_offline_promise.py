@@ -1330,6 +1330,39 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "const c = [...a, b.c / 2 / 1, .../x/.exec(s)];\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_unquoted_values_starting_with_backtick_or_equals(self):
+        # Codex on #33 (2ae3a23): an unquoted attribute value may begin with "`" (or "="), which
+        # the browser keeps, so a template-literal handler runs its ${...}.
+        for rel, source in [("src/i.html", "<button onclick=`${fetch(url)}`>Go</button>"),
+                            ("src/c.vue", "<template><b @click=`${fetch(u)}`>x</b></template>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/i.html", "src/c.vue"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Clean decoy: a backtick-led value with no call.
+        self.assertEqual(self.clean("src/i.html", "<button title=`fetch` onclick=`go()`>Go</button>\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
+    def test_vue_dynamic_arguments_only_from_attribute_names(self):
+        # Codex on #33 (2ae3a23): ":[expr]" in a text node or inside another attribute's value is
+        # displayed, not run.
+        for source in ['<template><p>Example: :[fetch(url)]="x"</p></template>',
+                       "<template><p title='v-bind:[fetch(u)]=\"x\" @[fetch(u)]'>x</p></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
+        # Must-flag: dynamic arguments in attribute names, including quotes inside the argument.
+        for source in ['<template><b :[fetch(u)]="x">a</b></template>',
+                       "<template><b class=\"c\" v-bind:[fetch('u')]=\"x\">a</b></template>",
+                       '<template><b @[fetch(u)]="go">a</b></template>',
+                       '<template><b #[fetch(u)]>a</b></template>']:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        (self.repo / "src/c.vue").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

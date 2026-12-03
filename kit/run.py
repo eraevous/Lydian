@@ -2596,7 +2596,7 @@ JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "a
 HTML_TAG = re.compile(r"<[A-Za-z][^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
 HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 VUE_DIRECTIVE = re.compile(r"(?i)[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*")
-HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*)))?")
+HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>][^\t\n\f\r >]*)))?")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 TAG_NAME = re.compile(r"<(/?)([A-Za-z][^\t\n\f\r />\"']*)")
@@ -2926,7 +2926,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # would cut a tag short), and before v-pre blanking: a v-pre element's attributes
                 # are static, so its href still runs.
                 bodies += [found for value in re.findall(
-                    r"(?is)=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*))", live)
+                    r"(?is)=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>][^\t\n\f\r >]*))", live)
                     for found in [_javascript_url(next((v for v in value if v), ""))] if found]
             if framework == "vue":
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
@@ -3018,8 +3018,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # 801d7e8).
                 # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
                     # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
-                    bodies += [_html_unescape(arg) for arg in
-                               re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
+                    # Only in a tag's attribute names: other attributes' quoted values are blanked
+                    # first, and text nodes are not read (Codex on #33, 2ae3a23).
+                    bodies += [_html_unescape(arg) for tag in HTML_TAG.finditer(rest) for arg in
+                               re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", re.sub(
+                                   r"=[\t\n\f\r ]*(?:\"[^\"]*\"|'[^']*')", lambda v: " " * len(v.group(0)), tag.group(1)))]
                     # Only a tag's attributes are directives: the same words in a text node or in
                     # another attribute's value are displayed, not run (Codex on #33, 377f423).
                     bodies += [tuple(_html_unescape(v or "") for v in attr.groups()[1:])
