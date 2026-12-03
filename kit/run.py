@@ -2189,8 +2189,45 @@ def _offline_web(text, same_origin, markup):
     return found + _absolute_urls(text)
 
 
+def _go_code(text):
+    """Go source with comments dropped and string and rune contents emptied, by Go's own rules: a
+    raw `...` string has no escapes (`C:\\` ends at its backtick), "..." and '...' do, and neither
+    runs past its line. The JS scanner read `C:\\` as escaping the backtick and hid the code after it
+    (Codex on #33, 4920799). One pass, so nothing here can backtrack."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            out.append(" " + "\n" * text.count("\n", i, n if end < 0 else end))
+            i = n if end < 0 else end + 2
+        elif c == "`":
+            end = text.find("`", i + 1)
+            out.append('""' + "\n" * text.count("\n", i, n if end < 0 else end))
+            i = n if end < 0 else end + 1
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] not in (c, "\n"):
+                j += 2 if text[j] == "\\" else 1
+            if j < n and text[j] == c:
+                out.append('""')
+                i = j + 1
+            else:
+                # Unterminated, which Go rejects: the rest of the line stays visible as code, and
+                # no later quote on it is rescanned, so a line of "\ repeated stays linear.
+                out.append(text[i:j])
+                i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _offline_go(text):
-    code = code_only(text, False)
+    code = _go_code(text)
     found = []
     # Comments may sit inside an import spec (import h /* x */ "net/http"; Codex security review on
     # #33): drop them first, keeping line breaks.

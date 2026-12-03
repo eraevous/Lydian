@@ -393,6 +393,23 @@ class OfflinePromise(unittest.TestCase):
             (self.repo / stale).unlink(missing_ok=True)
         self.assertEqual(self.clean("src/c.jsx", "const C = () => <div title=\"a 'b'\">Don't {load(url)} it's fine, if a < b</div>;\n"), 1)
 
+    def test_go_strings_read_by_go_rules(self):
+        # Codex on #33 (4920799): a Go raw string has no escapes, so `C:\` ends at its backtick and
+        # can't hide the code after it; a rune literal '"' opens no string either.
+        for source in ['package main\nimport "net/http"\nconst dir = `C:\\`\nfunc main() { http.Get("https://example.com") }\n',
+                       'package main\nimport "net/http"\nvar q = \'"\'\nfunc main() { http.Get("x") }\nvar r = "\\""\n',
+                       'package main\nimport "net/http"\nvar q = \'`\'\nfunc main() { http.Get("x") }\nvar r = `y`\n']:
+            with self.subTest(source=source[35:60]):
+                (self.repo / "src/main.go").unlink(missing_ok=True)
+                self.flags("src/main.go", source, "http.Get")
+        (self.repo / "src/main.go").unlink()
+        import time
+        for evil in ['"\\' * 40000, "'\\" * 40000, "/*" * 40000]:
+            start = time.monotonic()
+            kit._go_code(evil)
+            self.assertLess(time.monotonic() - start, 0.5)
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport "net/http"\nconst dir = `C:\\`\nvar s = "http.Get(x)" // http.Get(y)\nfunc f(r *http.Request) {}\n'), 1)
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.
