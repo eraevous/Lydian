@@ -902,10 +902,22 @@ def _regex_can_start(code, window=False):
                                                                    and word.group(0) not in ("do", "else"))):
                             return False
                         return True
+                    # A labelled block (x: {}) is a statement when the label starts one: after ";",
+                    # "}", ")" or at the start. After "{" or "," it is more likely an object
+                    # property, so it stays division (Codex security review on #33, 00994de).
+                    if before.endswith(":"):
+                        label = _trailing_word(before[:-1].rstrip())
+                        if label:
+                            lead = before[:label.start()].rstrip()
+                            if window and len(lead) < 256:
+                                raise _NeedsMore
+                            if not lead or lead[-1] in ";})":
+                                return True
                     word = _trailing_word(before)
                     if window and word and word.start() < 256:
                         raise _NeedsMore
-                    return bool(word) and word.group(0) in ("else", "try", "finally", "do")
+                    # An optional-binding catch {} is a block too (00994de).
+                    return bool(word) and word.group(0) in ("else", "try", "finally", "do", "catch")
         if window:
             raise _NeedsMore
         return True
@@ -2700,8 +2712,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             def script_source(name, value):
                 if name in ("src", "href", "xlink:href"):
                     payload = _data_url_document(value, None)
-                    if isinstance(payload, str):
-                        bodies.append(payload)
+                    if isinstance(payload, list):
+                        bodies.append(tuple(payload))
                     elif payload:
                         notes.append(payload[0])
             inside, scripts = [], []
@@ -2865,12 +2877,13 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # <embed src>) is loaded and run like srcdoc (Codex security review on #33,
                 # 58676c3): decoded and read as markup the same way. Any element counts.
                 value = next((v for v in attr.groups()[1:] if v is not None), None)
-                doc = value and _data_url_document(value)
+                doc = _data_url_document(value) if value else None
                 if doc is not None:
                     if depth >= 3:
                         found.append("data: URL nested too deeply to read (fails closed)")
-                    elif isinstance(doc, str):
-                        found += _offline_web(doc, same_origin, True, None, False, depth + 1)
+                    elif isinstance(doc, list):
+                        for reading in doc:
+                            found += _offline_web(reading, same_origin, True, None, False, depth + 1)
                     else:
                         found.append(doc[0])
                 if not re.match(r"(?i)<iframe(?=[\s/>]|$)", tag.group(0)):
@@ -2893,7 +2906,8 @@ def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
     """The document a data: URL attribute value holds, when its type is in types (HTML, XML or
     SVG by default; None for any type, as for a script's source, which runs whatever it holds): the
     value is decoded once, tabs and line breaks dropped and edge spaces and controls stripped as
-    the URL parser does, then the body base64- or percent-decoded. None for any other value. A body
+    the URL parser does, then the body base64- or percent-decoded, returned as a list of
+    readings (see the charset note below). None for any other value. A body
     that can't be decoded, or decodes past 2 MB, is returned as a one-item tuple naming the
     failure, so it fails closed."""
     url = re.sub(r"[\t\n\r]", "", _html_unescape(value)).strip(URL_STRIP)
@@ -2911,7 +2925,21 @@ def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
             return ("data: URL document not decodable (fails closed)",)
     if len(body) > 2 * 1024 * 1024:
         return ("data: URL document too large to read (fails closed)",)
-    return body.decode("utf-8", "replace")
+    # Decoded as the browser decodes it (Codex security review on #33, 00994de): a byte-order mark
+    # is certain, then the declared charset, then UTF-8. A charset Python doesn't know fails
+    # closed rather than being read as UTF-8.
+    for bom, codec in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        if body.startswith(bom):
+            return [body[len(bom):].decode(codec, "replace")]
+    charset = next((p.split("=", 1)[1].strip(" \t\n\f\r\"'") for p in params[1:] if p.startswith("charset=")), "utf-8")
+    try:
+        text = body.decode(charset or "utf-8", "replace")
+    except LookupError:
+        return ("data: URL document in an unknown encoding (fails closed)",)
+    # A charset Python knows but a browser may not (utf-7) must not hide what the browser's
+    # fallback reading shows: any reading other than UTF-8 comes with the UTF-8 one.
+    plain = body.decode("utf-8", "replace")
+    return [text] if text == plain else [text, plain]
 
 
 def _xml_text(body):
