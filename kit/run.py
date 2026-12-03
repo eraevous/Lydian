@@ -2488,7 +2488,10 @@ def _meta_refresh_urls(text):
         if attrs.get("http-equiv", "").strip(" \t\n\f\r").lower() != "refresh":
             continue
         target = REFRESH_CONTENT.match(attrs.get("content", ""))
-        host = target and re.match(r"[\x00-\x20]*" + URL_HOST, target.group(1))
+        # A URL parser drops tabs and line breaks anywhere in it (h&#9;ttps://, cdn.&#9;example;
+        # Codex on #33, b6e734a), so they go before the scheme and host are read.
+        url = re.sub(r"[\t\n\r]", "", target.group(1)) if target else ""
+        host = url and re.match(r"[\x00-\x20]*" + URL_HOST, url)
         if host:
             found.append(f"absolute-url {host.group(1).lower()}")
     return found

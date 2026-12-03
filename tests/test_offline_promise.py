@@ -588,6 +588,17 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/i.html").unlink(missing_ok=True)
                 self.flags("src/i.html", source + "\n", "absolute-url evil.example")
         (self.repo / "src/i.html").unlink()
+        # Codex on #33 (b6e734a): tabs and line breaks in the target are dropped by the URL parser.
+        for source in ['<meta http-equiv="refresh" content="0;url=h&#9;ttps://evil.example/x">',
+                       '<meta http-equiv="refresh" content="0;url=https:/&#10;/evil.example/x">']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "absolute-url evil.example")
+        (self.repo / "src/i.html").unlink()
+        self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url cdn.example.com", "reason": "mirror"}]
+        self.assertEqual(self.clean("src/i.html", '<meta http-equiv="refresh" content="0;url=https://cdn.&#9;example.com/x">\n'), 1)
+        (self.repo / "src/i.html").unlink()
+        self.config["allow"] = []
         for source in ['<meta http-equiv="refresh" content="30">', '<meta http-equiv="refresh" content="0;url=/next.html">',
                        '<meta name="description" content="0;url=https://evil.example/x">']:
             with self.subTest(source=source):
