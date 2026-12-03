@@ -2624,10 +2624,19 @@ def _markup_parts(text, textarea, expressions=None, foreign_out=None):
         yield from _markup_parts_around(text, textarea, "{{" if expressions == "vue" else "{")
         return
     if textarea != "html":
-        yield from (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).finditer(text)
+        if not textarea:
+            yield from MARKUP_PARTS_NO_TEXTAREA.finditer(text)
+            return
+        pos = 0
+        while (m := MARKUP_PARTS.search(text, pos)):
+            m = _html_script_part(m, text)
+            yield m
+            pos = max(m.end(), pos + 1)
         return
     pos, foreign, count = 0, [], {"svg": 0, "math": 0}   # count keeps "is one open" O(1)
     while (m := (MARKUP_PARTS_NO_TEXTAREA if foreign else MARKUP_PARTS_HTML).search(text, pos)):
+        if not foreign:
+            m = _html_script_part(m, text)
         if foreign_out is not None:
             foreign_out.append(bool(foreign))   # whether this part sits inside SVG or MathML
         yield m
@@ -2647,6 +2656,86 @@ def _markup_parts(text, textarea, expressions=None, foreign_out=None):
 
 
 MARKUP_START = re.compile(r"<[A-Za-z/!?]")
+SCRIPT_DATA_TOKEN = re.compile(r"(?i)(<!--)|(-->)|(</script)(?=[\t\n\f\r />])|(<script)(?=[\t\n\f\r />])")
+SCRIPT_CLOSE = re.compile(r"(?i)</script[^>]*>?")
+
+
+def _script_data_end(text, i):
+    """Where the HTML script body starting at i ends: the "</script" that closes it, or len(text).
+    The tokenizer's escape states are followed (Codex on #33, ac356c7): after "<!--" a "<script"
+    enters the double-escaped state, where "</script" only returns to the escaped state, and
+    "-->" returns to plain script data from either."""
+    state = 0   # 0 script data, 1 escaped, 2 double-escaped
+    while (m := SCRIPT_DATA_TOKEN.search(text, i)):
+        if m.group(1):
+            if not state:
+                state = 1
+            i = m.start() + 2   # "<!-->" and "<!--->" close at once: the dashes are shared
+        elif m.group(2):
+            state, i = 0, m.end()
+        elif m.group(3):
+            if state != 2:
+                return m.start()
+            state, i = 1, m.end()
+        else:
+            if state == 1:
+                state = 2
+            i = m.end()
+    return len(text)
+
+
+class _Part:
+    """A markup part whose span was corrected after the regex matched: .group(n), .start(), .end()."""
+    def __init__(self, text, start, end, groups):
+        self._text, self._start, self._end, self._groups = text, start, end, groups
+
+    def group(self, n=0):
+        return self._text[self._start:self._end] if n == 0 else self._groups.get(n)
+
+    def groups(self):
+        return tuple(self._groups.get(n) for n in range(1, 6))
+
+    def start(self, n=0):
+        return self._start
+
+    def end(self, n=0):
+        return self._end
+
+
+def _svelte_braces_blanked(text):
+    """text with the inside of each Svelte {...} expression replaced by "_" (same length), each
+    read to its close by the JS scanner; a block close ({/if}) is taken whole."""
+    out, i = list(text), text.find("{")
+    while i >= 0:
+        close = re.compile(r"\{\s*/[\w-]*\s*\}").match(text, i)
+        end = close.end() if close else _scan_code(text, i + 1, False, True)[1]
+        out[i + 1:max(i + 1, end - 1)] = "_" * (max(i + 1, end - 1) - (i + 1))
+        i = text.find("{", max(end, i + 1))
+    return "".join(out)
+
+
+def _html_script_part(m, text):
+    """m, or for an HTML <script> element, the part running to its real end tag (escape states
+    followed: _script_data_end)."""
+    if not (m.group(2) and m.group(3).lower() == "script"):
+        return m
+    head = SCRIPT_ELEMENT.match(text, m.start())
+    if not head or head.group(2) is None:
+        return m
+    close = SCRIPT_CLOSE.match(text, _script_data_end(text, head.start(2)))
+    end = close.end() if close else len(text)
+    if end == m.end():
+        return m
+    return _Part(text, m.start(), end, {2: text[m.start():end], 3: m.group(3)})
+
+
+def _html_script(element):
+    """SCRIPT_ELEMENT's match for an HTML <script> element, with its body ending where the
+    tokenizer ends it (_script_data_end): .group(1) attributes, .group(2) body or None."""
+    m = SCRIPT_ELEMENT.match(element)
+    if not m or m.group(2) is None:
+        return m
+    return _Part(element, 0, len(element), {1: m.group(1), 2: element[m.start(2):_script_data_end(element, m.start(2))]})
 
 
 def _markup_parts_around(text, textarea, opener):
@@ -2811,7 +2900,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # its character references can spell a call (f&#101;tch), so the decoded text is
                 # read too (Codex on #33, 04ccd92), and CDATA holds end tags (662611f).
                 foreign = (inside[-1] if textarea == "html" else not textarea) and not framework
-                script = (SCRIPT_ELEMENT_FOREIGN if foreign else SCRIPT_ELEMENT).match(m.group(2))
+                script = (SCRIPT_ELEMENT_FOREIGN.match(m.group(2)) if foreign else
+                          SCRIPT_ELEMENT.match(m.group(2)) if framework else _html_script(m.group(2)))
                 attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
                          for a in HTML_ATTR.finditer(script.group(1))]
                 # A script's source that is a data: URL runs the URL's payload, whatever its
@@ -2850,8 +2940,16 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 bodies.append(live[m.end():max(m.end(), end - 1)])
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
-                bodies += [tuple(_html_unescape(v) for v in found) for found in
-                           re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*))", live)]
+                # Only a tag's attributes are handlers: the same text in a text node or in another
+                # attribute's value is displayed (Codex on #33, ac356c7). In Svelte, {...}
+                # expressions are blanked before tags are found, so a ">" in one can't end a tag
+                # early; values are read from the unblanked text.
+                masked = _svelte_braces_blanked(live) if framework == "svelte" else live
+                for tag in HTML_TAG.finditer(masked):
+                    for attr in HTML_ATTR.finditer(masked, tag.start(1), tag.end(1)):
+                        if HANDLER_NAME.match(attr.group(1)) and attr.group(0) != attr.group(1):
+                            bodies.append(tuple(_html_unescape(live[attr.start(k):attr.end(k)])
+                                                for k in (2, 3, 4) if attr.start(k) >= 0))
             else:
                 # In plain HTML and SVG a handler is an attribute of a real tag: read each tag's
                 # attributes in order, so "onclick=..." inside another attribute's value or in text is
@@ -3050,7 +3148,7 @@ def _import_map_urls(text, textarea=True):
     controls stripped. Reported like any absolute URL, so an allow line names the host."""
     found = []
     for part in _markup_parts(text, textarea):
-        script = part.group(2) and part.group(3).lower() == "script" and SCRIPT_ELEMENT.match(part.group(2))
+        script = part.group(2) and part.group(3).lower() == "script" and _html_script(part.group(2))
         if not script or script.group(2) is None:
             continue
         kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))

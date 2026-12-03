@@ -1271,6 +1271,52 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/c.vue", source + "\n", "fetch")
         (self.repo / "src/c.vue").unlink()
 
+    def test_script_double_escape_state(self):
+        # Codex on #33 (ac356c7): after "<!--" in a script, a "<script>" enters the double-escaped
+        # state, where "</script>" does not end the element; the code after it still runs.
+        for source in ['<script><!--\nconst s = "<script></script>";\nfetch("/api/leak");\n--></script>',
+                       "<script><!-- <SCRIPT>\n</script>\nfetch(u)\n--></script>",
+                       "<script><!--<script/></script \nx>fetch(u)--></script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        # Clean decoys: an escaped script without "<script" ends at "</script>", "-->" leaves the
+        # double-escaped state, and "<!-->" closes at once, so the text after each is text.
+        for source in ['<script>var a = "<!--";</script><p>fetch(u) is text</p>',
+                       "<script><!--<script></script>--></script><p>fetch(u) is text</p>",
+                       "<script><!--></script><p>fetch(u) is text</p>",
+                       "<script>a = b; <script></script><p>fetch(u) is text</p>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
+    def test_framework_handlers_only_from_attributes(self):
+        # Codex on #33 (ac356c7): handler-like text in a Vue or Svelte text node, or inside another
+        # attribute's quoted value, is displayed, not run.
+        for rel, source in [("src/c.vue", '<template><p>Example: @click="fetch(url)"</p></template>'),
+                            ("src/c.vue", "<template><p title='@click=\"fetch(u)\" onclick=\"fetch(u)\"'>x</p></template>"),
+                            ("src/c.svelte", '<p>Example: onclick="fetch(url)"</p>'),
+                            ("src/c.svelte", "<p title='onclick=\"fetch(u)\"'>x</p>")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        # Must-flag: real handlers, quoted or not, including after a Svelte expression holding ">"
+        # (an attribute value or a block tag), which must not end the tag early.
+        for rel, source in [("src/c.vue", '<template><b @click="fetch(u)">x</b></template>'),
+                            ("src/c.vue", "<template><b v-on:click='fetch(u)'>x</b></template>"),
+                            ("src/c.vue", "<template><b @click=fetch(u)>x</b></template>"),
+                            ("src/c.svelte", '<button title={a > b} onclick="fetch(u)">x</button>'),
+                            ("src/c.svelte", '{#if a > b}<b title="x" onclick="fetch(u)">x</b>{/if}'),
+                            ("src/c.svelte", "<b onclick='fetch(u)'>x</b>")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/c.vue", "src/c.svelte"):
+            (self.repo / stale).unlink(missing_ok=True)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
