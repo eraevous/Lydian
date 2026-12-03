@@ -886,6 +886,26 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/i.html", source + "\n", needle)
         (self.repo / "src/i.html").unlink()
 
+    def test_self_closing_raw_text_in_svg(self):
+        # Codex on #33 (32e3988): in SVG (an .svg file, or inline SVG in HTML) "<style/>" and
+        # "<script/>" are empty elements, so the script after them runs.
+        for rel, source in [("src/i.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><style/><script>fetch('/api/leak')</script></svg>"),
+                            ("src/i.svg", "<?xml version=\"1.0\"?><svg><script href=\"a.js\" /><script>fetch(u)</script></svg>"),
+                            ("src/i.html", "<svg><STYLE /><script>fetch(u)</script></svg>"),
+                            ("src/i.html", "<svg><style type=\"text/css\"/><script>fetch(u)</script></svg>"),
+                            ("src/i.html", "<style/>a</style><script>fetch(u)</script>"),
+                            ("src/i.html", "<svg><style x=a/>fetch(u)</style></svg><script>fetch(u)</script>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.svg", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # Clean decoy: in HTML "<style/>" still opens raw text, so a script spelled inside it is
+        # style text.
+        for stale in ("src/i.svg", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/i.html", "<style/><script>fetch(u)</script></style>\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

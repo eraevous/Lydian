@@ -2443,7 +2443,16 @@ SCRIPT_ELEMENT = re.compile(r"(?is)<script(?=[\s/>]|$)((?>(?:[^>\"']|\"[^\"]*\"|
 # <textarea> is an ordinary element (inline SVG or MathML, an .svg file), its children parse.
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
     r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))", "|((?!))"))
+# In SVG and MathML, a start tag ending in a real "/>" (after whitespace, a quote or the name,
+# not inside an unquoted value) closes the element, so "<style/>" and "<script/>" are empty and the
+# markup after them parses (Codex on #33, 32e3988). Such a tag falls through to the plain tag
+# branch; the attributes are read atomically so many unclosed tags stay linear.
+FOREIGN_SELF_CLOSING = (r"(?!<(?:script|style)(?=[\s/>]|$)(?>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)"
+                        r"(?:(?<=[\s\"']/)|(?<=<script/)|(?<=<style/))>)")
+MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS_NO_TEXTAREA.pattern.replace(
+    "|(<(script|style)", "|" + FOREIGN_SELF_CLOSING + "(<(script|style)", 1))
 assert MARKUP_PARTS_NO_TEXTAREA.groups == MARKUP_PARTS.groups and "textarea" not in MARKUP_PARTS_NO_TEXTAREA.pattern
+assert FOREIGN_SELF_CLOSING in MARKUP_PARTS_NO_TEXTAREA.pattern
 # In HTML (not inside SVG or MathML) more elements hold only text, so no script or handler in them
 # runs (Codex on #33, 7bad8a1): title (escapable, like textarea), xmp, iframe, noembed, noframes,
 # noscript (raw text with scripting on, the only case where a script could run at all), and
