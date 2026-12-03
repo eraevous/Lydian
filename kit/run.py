@@ -3057,11 +3057,17 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             # In HTML a script with a src attribute (any value, even none) runs the file, never its
             # body (Codex on #33, 58676c3); the src URL and its handlers are read elsewhere. An SVG
             # script has no src, and Svelte and Vue compile every script block, so those bodies stay.
-            def script_source(name, value):
+            # A classic script's decoded source runs as a classic script, so its top-level
+            # this.fetch is the global fetch too (Codex on #33, 0e67e12); a module's is not.
+            def script_source(name, value, attrs):
                 if name in ("src", "href", "xlink:href"):
                     payload = _data_url_document(value, None)
                     if isinstance(payload, list):
                         bodies.append(tuple(payload))
+                        kind = next((v for n, v in attrs if n == "type"), "")
+                        if not framework and _html_unescape(kind).split(";")[0].strip(" \t\n\f\r").lower() != "module" \
+                                and any(_global_this_fetch(r) for r in payload):
+                            notes.append("fetch")
                     elif payload:
                         notes.append(payload[0])
             inside, scripts = [], []
@@ -3074,7 +3080,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                                  for a in HTML_ATTR.finditer(m.group(5), name.end())]
                     if framework or _script_type_runs(tag_attrs):
                         for attr_name, value in tag_attrs:
-                            script_source(attr_name, value)
+                            script_source(attr_name, value, tag_attrs)
                 if not (m.group(2) and m.group(3).lower() == "script"):
                     continue
                 # Inside SVG or MathML (and in an .svg file) the parser decodes a script's text:
@@ -3090,7 +3096,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # element's type still decides: a data block's source never runs (aff43fa).
                 if framework or _script_type_runs(attrs):
                     for name, value in attrs:
-                        script_source(name, value)
+                        script_source(name, value, attrs)
                 if textarea == "html" and not inside[-1] and any(name == "src" for name, _ in attrs):
                     continue
                 scripts.append((script, foreign))

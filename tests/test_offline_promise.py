@@ -1712,6 +1712,22 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_global_this_fetch_in_classic_script_sources(self):
+        # Codex on #33 (0e67e12): a classic script whose source is a data: URL runs the payload as
+        # a classic script, so its top-level this.fetch(...) is the global fetch too.
+        for source in ["<script src=\"data:text/javascript,this.fetch('/api/leak')\"></script>",
+                       "<svg><script href=\"data:,this.fetch(u)\"/></svg>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        # Clean decoys: a module source, and this inside a function in a classic source.
+        for source in ['<script type="module" src="data:text/javascript,this.fetch(u)"></script>',
+                       '<script src="data:text/javascript,function f(){ return this.fetch(u); }"></script>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
