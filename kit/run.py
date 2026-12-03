@@ -2337,9 +2337,90 @@ JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "a
 
 
 HTML_TAG = re.compile(r"<[A-Za-z][^\s/>\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
+HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\s/>\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 HTML_ATTR = re.compile(r"([^\s\"'>/=]+)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*)))?")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
+TAG_NAME = re.compile(r"<(/?)([A-Za-z][^\s/>\"']*)")
+VOID_ELEMENTS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+
+def _self_closing(tag):
+    """Whether a start tag ends in "/>" the parser takes as self-closing: the "/" right after the
+    name, a quote or whitespace. After an unquoted value it is part of the value (<svg x=a/>), and
+    anything else reads as not self-closing, which keeps more of the file in view."""
+    return bool(re.search(r"(?:^<[A-Za-z][^\s/>\"']*|[\s\"'])/>$", tag))
+
+
+def _markup_parts(text, textarea):
+    """MARKUP_PARTS matches over text. textarea=True or False: <textarea> is raw text everywhere or
+    nowhere. textarea="html": it is raw text except inside an open <svg> or <math> element, where it
+    is an ordinary element whose children parse (Codex on #33, 70754a9: an SVG elsewhere in the page
+    changes nothing). Open foreign elements are kept as a stack: a close pops only an element that
+    is open (a stray </math> inside <svg> closes nothing). Breakouts and integration points are not
+    modelled, so the reading errs toward foreign, where more is read."""
+    if textarea != "html":
+        yield from (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).finditer(text)
+        return
+    pos, foreign, count = 0, [], {"svg": 0, "math": 0}   # count keeps "is one open" O(1)
+    while (m := (MARKUP_PARTS_NO_TEXTAREA if foreign else MARKUP_PARTS).search(text, pos)):
+        yield m
+        pos = m.end()
+        name = m.group(5) and TAG_NAME.match(m.group(5))
+        if name and name.group(2).lower() in count:
+            tag = name.group(2).lower()
+            if not name.group(1):
+                if not _self_closing(m.group(5)):
+                    foreign.append(tag)
+                    count[tag] += 1
+            elif count[tag]:
+                while foreign:
+                    count[foreign[-1]] -= 1
+                    if foreign.pop() == tag:
+                        break
+
+
+def _vue_pre_spans(rest):
+    """The spans of Vue template elements marked v-pre, which Vue shows as written: no {{ }} and no
+    directive in the element or below it is compiled (Codex on #33, 70754a9). Found by the same
+    walk as interpolation, so a "<pre v-pre" inside {{ }} starts nothing. An element runs to the
+    first close tag of its name in any case; nested opens count only with the exact same name, so
+    a misread ends the span early, never late. Void elements, and any tag ending in "/>" (read
+    loosely here, since a shorter span is the safe side), cover only their tag."""
+    spans, pos = [], 0
+    while (m := VUE_PARTS.search(rest, pos)):
+        if m.group(0) == "{{":
+            pos = max(_scan_code(rest, m.end(), False, True)[1], m.end())
+            continue
+        pos = m.end()
+        name = TAG_NAME.match(m.group(0))
+        if not name or name.group(1) or not any(
+                a.group(1) == "v-pre" for a in HTML_ATTR.finditer(m.group(0), name.end())):
+            continue
+        if m.group(0).endswith("/>") or name.group(2).lower() in VOID_ELEMENTS:
+            spans.append((m.start(), m.end()))
+            continue
+        depth, end = 1, len(rest)
+        for t in HTML_TAG_ANY.finditer(rest, pos):
+            inner = TAG_NAME.match(t.group(0))
+            if inner.group(1) and inner.group(2).lower() == name.group(2).lower():
+                depth -= 1
+            elif not inner.group(1) and inner.group(2) == name.group(2) and not t.group(0).endswith("/>"):
+                depth += 1
+            if not depth:
+                end = t.end()
+                break
+        spans.append((m.start(), end))
+        pos = end
+    return spans
+
+
+def _blank_spans(text, spans):
+    out, last = [], 0
+    for start, end in spans:
+        out += [text[last:start], re.sub(r"[^\n]", " ", text[start:end])]
+        last = end
+    return "".join(out) + text[last:]
 
 
 def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, textarea=True):
@@ -2360,7 +2441,11 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
             return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):max(len(head), end)]) + m.group(0)[max(len(head), end):]
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
         return m.group(0) if keep else re.sub(r"[^\n]", " ", m.group(0))
-    return (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).sub(blank, text)
+    out, last = [], 0
+    for m in _markup_parts(text, textarea):
+        out += [text[last:m.start()], blank(m)]
+        last = m.end()
+    return "".join(out) + text[last:]
 
 
 def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
@@ -2371,11 +2456,15 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # URLs below are still read from the raw text, comments included.
         # <textarea> holds text only in plain HTML: in inline SVG or MathML, and in an .svg file,
         # it is an ordinary element whose children parse (and a <script> there runs).
-        plain = framework is None and not re.search(r"(?i)<(?:svg|math)\b|^\s*<\?xml", text)
+        # Which namespace a textarea is in is read per element (Codex on #33, 70754a9).
+        plain = framework is None and not re.match(r"\s*<\?xml", text)
         # Svelte and Vue parse a textarea's contents themselves (expressions included), so it is
         # kept whole there; only inline SVG or MathML, or an .svg file, makes it an ordinary element.
-        textarea = plain or bool(framework)
+        textarea = "html" if plain else bool(framework)
         live = _markup_mask(text, rcdata=plain, textarea=textarea)
+        if framework == "vue":
+            # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs.
+            pre = _vue_pre_spans(_markup_mask(text, scripts=True))
         # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
         # (<script data-note=">">; Codex on #33, 781ce81).
         # In HTML and SVG, a <script> whose type isn't JavaScript or "module" is a data block and never runs
@@ -2386,9 +2475,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # so a file of unclosed "<script type=" stays linear (each one rescanned to the end before).
         # Scripts are found by walking markup tokens, so "<script" inside another tag's quoted
         # value is skipped with that tag (<div title="<script>...">; Codex on #33, 59fd21c).
-        parts = MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA
-        scripts = (SCRIPT_ELEMENT.match(m.group(2)) for m in parts.finditer(live)
-                   if m.group(2) and m.group(3).lower() == "script")
+        scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea)
+                   if m.group(2) and m.group(3).lower() == "script"]
+        if framework == "vue":
+            # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
+            # elements were taken above, so a v-pre span can't hide one.
+            live = _blank_spans(live, pre)
         for script in scripts:
             kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                          if attr.group(1).lower() == "type"), None)
@@ -2426,6 +2518,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # in Vue its bound and directive attributes (:src="...", v-if="...", v-bind:title="...").
         if framework in ("svelte", "vue"):
             rest = _markup_mask(text, scripts=True)
+            if framework == "vue":
+                rest = _blank_spans(rest, pre)
             scan = rest
             if framework == "vue":
                 # Vue interpolates {{ }} only in text, so walk left to right: a tag (its quoted

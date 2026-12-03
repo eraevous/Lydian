@@ -577,6 +577,41 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
 
+    def test_textarea_namespace_and_vue_v_pre(self):
+        # Codex on #33 (70754a9): an SVG elsewhere doesn't make every textarea parse its children;
+        # only one opened inside an SVG or MathML element does. Vue's v-pre shows its subtree as
+        # written, so {{ }} and directives there never run.
+        for rel, source in [("src/i.html", "<svg></svg><textarea><script>fetch(url)</script></textarea>"),
+                            ("src/i.html", "<svg/><textarea><script>fetch(url)</script></textarea>"),
+                            ("src/i.html", "<math></math><textarea><b onclick=fetch(u)>x</b></textarea>"),
+                            ("src/c.vue", "<template><pre v-pre>{{ fetch(url) }}</pre></template>"),
+                            ("src/c.vue", '<template><div v-pre><b @click="fetch(u)">{{ fetch(u) }}</b></div></template>'),
+                            ("src/c.vue", "<template><div v-pre><div>{{ x }}</div>{{ fetch(u) }}</div></template>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        # Must-flag: a textarea still inside SVG or MathML (a stray close of the other namespace,
+        # an unquoted value ending in "/", an unclosed SVG) parses its children, and code after a
+        # v-pre element, or in a {{ }} that only spells v-pre, still runs.
+        for rel, source in [("src/i.html", "<svg><textarea><script>fetch(u)</script></textarea></svg>"),
+                            ("src/i.html", "<svg></math><textarea><script>fetch(u)</script></textarea>"),
+                            ("src/i.html", "<svg x=a/><textarea><script>fetch(u)</script></textarea>"),
+                            ("src/i.html", "<svg><svg></svg><textarea><script>fetch(u)</script></textarea>"),
+                            ("src/i.html", "<textarea><svg></textarea><script>fetch(u)</script>"),
+                            ("src/c.vue", "<template><pre v-pre>{{ x }}</pre>{{ fetch(u) }}</template>"),
+                            ("src/c.vue", "<template><img v-pre>{{ fetch(u) }}</template>"),
+                            ("src/c.vue", "<template><p v-pre/>{{ fetch(u) }}</template>"),
+                            ("src/c.vue", "<template><Div v-pre><div></Div>{{ fetch(u) }}</template>"),
+                            ("src/c.vue", '<template><b title="v-pre">{{ fetch(u) }}</b></template>'),
+                            ("src/c.vue", "<template>{{ a <pre v-pre ? fetch(u) : b }}</template>"),
+                            ("src/c.vue", "<template><pre v-pre></pre><b @click=\"fetch(u)\">x</b></template>"),
+                            ("src/c.vue", "<template><div v-pre></template><script>fetch(u)</script>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
