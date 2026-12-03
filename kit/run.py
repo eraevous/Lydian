@@ -2944,10 +2944,11 @@ def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
 
 def _xml_text(body):
     """An SVG or MathML script's text as the parser hands it over: character references decoded,
-    CDATA sections kept as written, their markers dropped (Codex on #33, 04ccd92)."""
+    CDATA sections kept as written, their markers dropped (Codex on #33, 04ccd92), and comments and
+    processing instructions outside CDATA dropped, as they are nodes of their own (a39a615)."""
     out, pos = [], 0
-    for m in re.finditer(r"(?s)<!\[CDATA\[(.*?)(?:\]\]>|$)", body):
-        out += [_html_unescape(body[pos:m.start()]), m.group(1)]
+    for m in re.finditer(r"(?s)<!\[CDATA\[(.*?)(?:\]\]>|$)|<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)", body):
+        out += [_html_unescape(body[pos:m.start()]), m.group(1) or ""]
         pos = m.end()
     return "".join(out) + _html_unescape(body[pos:])
 
@@ -3160,24 +3161,31 @@ def offline_promise(root, config, policy):
                 elif name in names:
                     files.append(path)
             dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink()]
+    def read(path):
+        # A UTF-8 or UTF-16 byte-order mark decides the encoding, as a browser decides it (Codex
+        # on #33, a39a615); otherwise UTF-8. Line ends are translated as read_text did.
+        raw = path.read_bytes()
+        codec = next((c for bom, c in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+                      if raw.startswith(bom)), "utf-8")
+        return raw.decode(codec, errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     scanned = 0
     for path in sorted(set(files)):
         rel = path.relative_to(root).as_posix()
         lower = rel.lower()
         if lower.endswith(".py"):
             # Python that writes HTML (Fathom's reports) carries its resource URLs in strings.
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = read(path)
             found = _offline_python(text) + _absolute_urls(text)
         elif lower.endswith(OFFLINE_JS_EXT) or lower.endswith(OFFLINE_MARKUP_EXT):
-            found = _offline_web(path.read_text(encoding="utf-8", errors="replace"), same_origin,
+            found = _offline_web(read(path), same_origin,
                                  lower.endswith(OFFLINE_MARKUP_EXT),
                                  next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None),
                                  lower.endswith((".jsx", ".tsx")))
         elif lower.endswith(OFFLINE_CSS_EXT):
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = read(path)
             found = _absolute_urls(text)
         elif lower.endswith(".go"):
-            found = _offline_go(path.read_text(encoding="utf-8", errors="replace"))
+            found = _offline_go(read(path))
         else:
             continue
         scanned += 1

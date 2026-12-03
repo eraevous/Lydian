@@ -1064,6 +1064,34 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/i.html", "<iframe src=\"data:text/html;charset=utf-7,%3Cscript%3E+fetch(u)%3C/script%3E\"></iframe>\n", "fetch")
         (self.repo / "src/i.html").unlink()
 
+    def test_xml_comments_in_svg_scripts_and_bom_marked_files(self):
+        # Codex on #33 (a39a615): XML comments in an SVG script are no part of its text, so
+        # their apostrophes can't hide the call between them.
+        for rel, source in [("src/i.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script><!-- Don't -->fetch(\"/api/leak\");<!-- it's local --></script></svg>"),
+                            ("src/i.html", "<svg><script><!-- Don't -->fetch(u);<!-- it's --></script></svg>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.svg", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # A comment-like run inside CDATA stays script text.
+        for stale in ("src/i.svg", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/i.svg", "<svg><script><![CDATA[ var s = '<!-- fetch(u) -->'; ]]></script></svg>\n"), 1)
+        (self.repo / "src/i.svg").unlink()
+        # A file starting with a UTF-16 byte-order mark is read as UTF-16, as the browser reads it.
+        for rel, codec, bom in [("src/i.html", "utf-16-le", b"\xff\xfe"), ("src/i.html", "utf-16-be", b"\xfe\xff"),
+                                ("src/i.svg", "utf-16-le", b"\xff\xfe"), ("src/a.js", "utf-16-le", b"\xff\xfe")]:
+            with self.subTest(rel=rel, codec=codec):
+                for stale in ("src/i.svg", "src/i.html", "src/a.js"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                body = "fetch(\"/api/leak\")" if rel.endswith(".js") else "<script>fetch(\"/api/leak\")</script>"
+                (self.repo / rel).write_bytes(bom + (body + "\n").encode(codec))
+                with self.assertRaises(kit.KitError) as caught:
+                    self.run_module()
+                self.assertIn("fetch", str(caught.exception))
+        for stale in ("src/i.svg", "src/i.html", "src/a.js"):
+            (self.repo / stale).unlink(missing_ok=True)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
