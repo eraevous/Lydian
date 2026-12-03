@@ -410,6 +410,19 @@ class OfflinePromise(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 0.5)
         self.assertEqual(self.clean("src/main.go", 'package main\nimport "net/http"\nconst dir = `C:\\`\nvar s = "http.Get(x)" // http.Get(y)\nfunc f(r *http.Request) {}\n'), 1)
 
+    def test_character_references_name_one_host(self):
+        # Codex on #33 (7380a44): a character reference in a host is decoded before the host is read,
+        # so the raw spelling doesn't add a fragment ("cdn&") the allow line can't name.
+        self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url cdn.example.com", "reason": "logo"}]
+        for markup in ['<img src="https://cdn&#46;example.com/x">', "<img src=https://cdn&period;example.com/x>",
+                       '<div style="background:url(https://cdn&#46;example.com/x)"></div>',
+                       '<img src="https://cdn&#x2e;example.com/x">']:
+            with self.subTest(markup=markup):
+                self.assertEqual(self.clean("src/i.html", markup + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+        self.config["allow"] = []
+        self.flags("src/i.html", '<img src="https://cdn&#46;example.com/x">\n', "absolute-url cdn.example.com")
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.

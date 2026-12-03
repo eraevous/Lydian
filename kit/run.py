@@ -2006,9 +2006,12 @@ def _absolute_urls(text):
     # separator (Codex on #33, 86590fe).
     # The same text can be both (no escapes), so each view keeps the reading(s) it came from.
     # views is the six decodings, then the same six edge-stripped: the last three of each six are CSS.
-    kinds = [(v, i % 6 >= 3) for i, v in enumerate(views)]
-    for view, css in dict.fromkeys(kinds + [(squeeze(v), css) for v, css in kinds]):
-        found += _absolute_urls_raw(view, css)
+    # The views not HTML-decoded (raw, and raw then CSS-decoded: every third) drop a host holding
+    # "&": the decoded views read that same value with its references resolved, so the raw spelling
+    # would only add a fragment like "cdn&" from cdn&#46;example.com (Codex on #33, 7380a44).
+    kinds = [(v, i % 6 >= 3, i % 3 == 0) for i, v in enumerate(views)]
+    for view, css, raw in dict.fromkeys(kinds + [(squeeze(v), css, raw) for v, css, raw in kinds]):
+        found += [f for f in _absolute_urls_raw(view, css) if not (raw and "&" in f)]
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
