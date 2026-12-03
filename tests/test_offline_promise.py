@@ -1535,6 +1535,18 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/i.html", source + "\n", "fetch")
         (self.repo / "src/i.html").unlink()
 
+    def test_block_comment_line_break_ends_a_jump(self):
+        # Codex on #33 (617eb5b): a block comment holding a line terminator counts as a line
+        # break, so "break /*\n*/ outer / 2" ends at "break" and "outer / 2" divides.
+        for sep in ("\n", "\r", "\u2028"):
+            with self.subTest(sep=repr(sep)):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", f"let outer = 8; outer: while (true) {{ break /*{sep}*/ outer / 2; }} fetch(\"/api/leak\"); outer / 2;\n", "fetch")
+        # Must-flag kept: a one-line comment keeps the label on the break's line.
+        (self.repo / "src/a.js").unlink()
+        self.flags("src/a.js", "outer: for (;;) { break /* x */ outer\n/'/.test(s); } fetch(u); /'/;\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

@@ -1117,8 +1117,10 @@ def _scan_code(text, i, python, nested, html=False, ts=False):
             continue
         if not python and text.startswith("/*", i):
             end = text.find("*/", i + 2)
+            # A comment holding a line terminator is a line break for ASI ("break /*\n*/ x" ends
+            # at break; Codex on #33, 617eb5b), so it is kept as one; otherwise a space.
+            out.append("\n" if JS_LINE_END.search(text, i + 2, n if end < 0 else end) else " ")
             i = n if end < 0 else end + 2
-            out.append(" ")
             continue
         if not python and c == "/" and regex_can_start():
             # A regex literal: skip it whole, so a quote inside (/can't/) isn't read as a string
