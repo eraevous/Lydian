@@ -938,7 +938,20 @@ def _regex_can_start(code, window=False):
                     before = _trailing_word(head)
                     if window and (len(head) < 256 or (before and before.start() < 256)):
                         raise _NeedsMore
-                    return bool(before) and before.group(0) in ("if", "while", "for", "with")
+                    if not before:
+                        return False
+                    word, j = before.group(0), before.start()
+                    # for await (...) is a loop header too (Codex on #33, 5729e2f).
+                    if word == "await":
+                        prior = _trailing_word(head[:j].rstrip())
+                        if window and prior and prior.start() < 256:
+                            raise _NeedsMore
+                        if prior and prior.group(0) == "for":
+                            word, j = "for", prior.start()
+                    # After a dot the word is a method (obj.if() / 2 divides; 5729e2f).
+                    while j and head[j - 1].isspace():
+                        j -= 1
+                    return word in ("if", "while", "for", "with") and not (j and head[j - 1] == ".")
         if window:
             raise _NeedsMore
         return False

@@ -1128,6 +1128,22 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "const s = `<!-- fetch(u) -->`;\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_control_headers_member_calls_and_for_await(self):
+        # Codex on #33 (5729e2f): obj.if() is a method call, so "/" after it divides; for
+        # await (...) is a loop header, so "/" after it starts a regex.
+        for source in ["const obj = { if() { return 8; } }; obj.if() / 2; fetch('/api/leak'); obj.if() / 2;",
+                       "obj?.while(1) / 2; fetch(u); obj . for(1) / 2;",
+                       "async function run(){ for await (const x of []) /'/.test(x); fetch('/api/leak'); /'/.test('x'); } run();"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoys: a real if header before a regex, and await (x) / 2 as division.
+        for source in ["if (a) /'/.test(b);", "async function f(){ return await (x) / 2 / 1; }"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source + "\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
