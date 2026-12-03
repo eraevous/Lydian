@@ -2304,6 +2304,11 @@ def _jsx_can_start(text, mask, previous, j):
         return True
     if text[k] in "(,=:[!&|?{};>":
         return True
+    # After an arithmetic or bitwise operator an expression starts too (1 + <p>; Codex on #33,
+    # 5deed62), but not after a postfix ++ or -- (i++ <b is a comparison). "/" is left out, as it
+    # may end a regex literal (/a/ <b), and "<", as "<<" is a shift (a <<b).
+    if text[k] in "+-*%^~":
+        return not (text[k] in "+-" and k and text[k - 1] == text[k])
     word = re.search(r"(?<![\w$.])[A-Za-z_$][\w$]*$", text[max(0, k - 15):k + 1])
     return bool(word) and word.group(0) in JSX_KEYWORDS
 

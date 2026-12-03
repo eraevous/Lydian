@@ -921,6 +921,29 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.html", '<a href="/next" ping="/ping /audit">Next</a>\n'), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_jsx_after_arithmetic_operators(self):
+        # Codex on #33 (5deed62): JSX can follow any binary or unary operator, so its text's
+        # apostrophes can't pair up and hide an expression after "+", "-", "*", "%", "^" or "~".
+        for op in ("+", "-", "*", "%", "^", "~"):
+            for rel in ("src/a.jsx", "src/a.tsx"):
+                with self.subTest(op=op, rel=rel):
+                    for stale in ("src/a.jsx", "src/a.tsx"):
+                        (self.repo / stale).unlink(missing_ok=True)
+                    self.flags(rel, f"const x = 1 {op} <p>Don't {{fetch('/api/leak')}} until it's ready</p>;\n", "fetch")
+        # Must-flag: a postfix "++" or "--", a shift and a regex literal before "<" make it a
+        # comparison, not JSX, so the code after it is still read.
+        for source in ["if (i++ <b) fetch(u);", "if (i-- <b) fetch(u);", "if (a <<b) fetch(u);",
+                       "if (/a/ <b) fetch(u);"]:
+            with self.subTest(source=source):
+                for stale in ("src/a.jsx", "src/a.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags("src/a.jsx", source + "\n", "fetch")
+        # Clean decoy: JSX text after an operator is still text.
+        for stale in ("src/a.jsx", "src/a.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/a.jsx", "const x = '' + <p>fetch(url) isn't run</p>;\n"), 1)
+        (self.repo / "src/a.jsx").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
