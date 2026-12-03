@@ -2321,14 +2321,16 @@ def _type_parameters(text, name):
 
 # An end tag ends a raw-text element at "</name" followed by whitespace, "/" or ">", and runs to
 # its ">" (</script data-x>, </script/>; Codex on #33, 28c4a20), as the browser reads it.
-MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\s/>])[^>]*>?|$))"
-                          r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))"
+# A start tag's name likewise ends only at whitespace, "/" or ">": <style-guide> is a custom
+# element, not a <style> that runs to the end of the file (Codex on #33, bf99047).
+MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\s/>])[^>]*>?|$))"
+                          r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
-SCRIPT_ELEMENT = re.compile(r"(?is)<script\b((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script(?=[\s/>])[^>]*>?|$)|$)")
+SCRIPT_ELEMENT = re.compile(r"(?is)<script(?=[\s/>]|$)((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script(?=[\s/>])[^>]*>?|$)|$)")
 # The same parts with no textarea branch (a never-matching group keeps the numbering): where
 # <textarea> is an ordinary element (inline SVG or MathML, an .svg file), its children parse.
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
-    r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))", "|((?!))"))
+    r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))", "|((?!))"))
 assert MARKUP_PARTS_NO_TEXTAREA.groups == MARKUP_PARTS.groups and "textarea" not in MARKUP_PARTS_NO_TEXTAREA.pattern
 JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
             "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
@@ -2467,7 +2469,7 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
         if (bodies and m.group(2) and not scripts) or (rcdata and m.group(4)):
             # Only the contents: the opening tag stays readable, and the closing tag stays so the
             # element still ends where it did.
-            head = re.match(r"(?is)<(?:script|style|textarea)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
+            head = re.match(r"(?is)<(?:script|style|textarea)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
             tail = re.search(r"(?is)</(?:script|style|textarea)(?=[\s/>])[^>]*>?$", m.group(0))
             end = len(m.group(0)) - (len(tail.group(0)) if tail else 0)
             return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):max(len(head), end)]) + m.group(0)[max(len(head), end):]
@@ -2626,7 +2628,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
         # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
         for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
-            if not re.match(r"(?i)<iframe\b", tag.group(0)):
+            if not re.match(r"(?i)<iframe(?=[\s/>]|$)", tag.group(0)):
                 continue
             for attr in HTML_ATTR.finditer(tag.group(1)):
                 if attr.group(1).lower() == "srcdoc":
@@ -2651,7 +2653,7 @@ def _meta_refresh_urls(text):
     like any absolute URL, so an allow line names the host."""
     found = []
     for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
-        if not re.match(r"(?i)<meta\b", tag.group(0)):
+        if not re.match(r"(?i)<meta(?=[\s/>]|$)", tag.group(0)):
             continue
         attrs = {}
         for attr in HTML_ATTR.finditer(tag.group(1)):

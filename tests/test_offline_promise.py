@@ -644,6 +644,30 @@ class OfflinePromise(unittest.TestCase):
             small, large = cost(framework, unit, 1500), cost(framework, unit, 6000)
             self.assertLess(large, 8 * small + 0.5)
 
+    def test_raw_text_names_need_a_delimiter(self):
+        # Codex on #33 (bf99047): a custom element whose name starts like a raw-text element
+        # (<style-guide>, <script-x>, <textarea-y>) is an ordinary element: it can't swallow the
+        # script after it.
+        for rel, source in [("src/i.html", "<style-guide>Example</style-guide><script>fetch(url)</script>"),
+                            ("src/i.html", "<script-x>a</script-x><script>fetch(url)</script>"),
+                            ("src/i.html", "<textarea-y>a</textarea-y><b onclick=fetch(u)>x</b>"),
+                            ("src/c.vue", "<template><style-guide/>{{ fetch(url) }}</template>"),
+                            ("src/c.svelte", "<style-guide>a</style-guide>{fetch(url)}")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # Clean decoy: the real raw-text elements, closed by whitespace, "/" or ">", still hold
+        # their contents as text, and an <iframe-x> or <meta-x> is no iframe or refresh.
+        for source in ['<textarea\n>fetch(url)</textarea>', '<style/>fetch(url)</style>',
+                       '<script type="text/plain">fetch(url)</script>',
+                       '<iframe-x srcdoc="<script>fetch(u)</script>"></iframe-x>',
+                       '<meta-x http-equiv="refresh" content="0;url=https://evil.example/x">']:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
