@@ -849,7 +849,7 @@ class _NeedsMore(Exception):
     """A bracket match ran past (or too close to) the start of the window: retry on all of it."""
 
 
-def _regex_can_start(code, window=False):
+def _regex_can_start(code, window=False, nonnull=False):
     """True when a "/" after `code` begins a JS regex literal rather than a division: after an
     operator, an opening bracket, a comma or semicolon, a keyword, or at the start. With window,
     `code` is only the end of the scanned code; a match that needs more raises _NeedsMore."""
@@ -862,6 +862,16 @@ def _regex_can_start(code, window=False):
         return True
     if stripped.endswith(("++", "--")) and re.search(r"[\w$)\]]\s*(?:\+\+|--)$", stripped):
         return False   # postfix x++ / 2 is division (Codex on #29)
+    if nonnull and stripped[-1] == "!":
+        # The TypeScript reading: "n!" after an operand is a non-null assertion, so "/" divides
+        # (n! / 2; Codex on #33, 05f0719). Not after a keyword (return !/x/.test(s)).
+        head = stripped.rstrip("!").rstrip()
+        if window and len(head) < 256:
+            raise _NeedsMore
+        word = _trailing_word(head)
+        if head and head[-1] in ")]" or (word and word.start() + len(word.group(0)) == len(head)
+                                         and word.group(0) not in REGEX_KEYWORDS):
+            return False
     if stripped[-1] in "(,=:[!&|?{;+-*%<>~^":
         return True
     if stripped[-1] == "}":
@@ -984,7 +994,7 @@ def _regex_can_start(code, window=False):
 JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
 
 
-def _scan_code(text, i, python, nested, html=False):
+def _scan_code(text, i, python, nested, html=False, nonnull=False):
     """Scan from i, keeping code and dropping comments and string contents. Code inside a JS
     template's ${...} or a Python f-string's {...} runs, so it is scanned as code (Codex on #29).
     With nested set, stop at the "}" that closes the interpolation. Returns (code, next index)."""
@@ -1001,7 +1011,7 @@ def _scan_code(text, i, python, nested, html=False):
     def regex_can_start():
         code = scanned()
         if len(code) <= 2048:
-            return _regex_can_start(code)
+            return _regex_can_start(code, nonnull=nonnull)
         # The window ends at the last token, not in the whitespace after it: trailing whitespace is
         # measured on tails that double in size, so a long run of it costs its own length, not the
         # whole text's (Codex on #33, 58676c3).
@@ -1015,10 +1025,10 @@ def _scan_code(text, i, python, nested, html=False):
         size = 2048
         while end > size:
             try:
-                return _regex_can_start(code[end - size:end], window=True)
+                return _regex_can_start(code[end - size:end], window=True, nonnull=nonnull)
             except _NeedsMore:
                 size *= 4
-        return _regex_can_start(code[:end])
+        return _regex_can_start(code[:end], nonnull=nonnull)
     while i < n:
         c = text[i]
         if nested and python and spec:
@@ -1028,7 +1038,7 @@ def _scan_code(text, i, python, nested, html=False):
             if c == "}":
                 return "".join(out), i + 1
             if c == "{":
-                code, i = _scan_code(text, i + 1, python, True, html)
+                code, i = _scan_code(text, i + 1, python, True, html, nonnull)
                 out.append(" " + code + " ")
                 continue
             i += 1
@@ -1115,12 +1125,12 @@ def _scan_code(text, i, python, nested, html=False):
                 elif text[j] == "\\":
                     j += 2
                 elif interpolated and not python and text.startswith("${", j):
-                    code, j = _scan_code(text, j + 2, python, True, html)
+                    code, j = _scan_code(text, j + 2, python, True, html, nonnull)
                     out.append(" " + code + " ")
                 elif interpolated and python and text.startswith("{{", j):
                     j += 2
                 elif interpolated and python and text[j] == "{":
-                    code, j = _scan_code(text, j + 1, python, True, html)
+                    code, j = _scan_code(text, j + 1, python, True, html, nonnull)
                     out.append(" " + code + " ")
                 else:
                     j += 1
@@ -1143,12 +1153,12 @@ def _scan_code(text, i, python, nested, html=False):
     return "".join(out), i
 
 
-def code_only(text, python, html=False):
+def code_only(text, python, html=False, nonnull=False):
     """The text with comments removed and string literals emptied (interpolated code kept), by a
     small scanner: a regex can't tell a string holding "/*" from a comment (Codex on #29), so
     neither comments nor strings can hide or forge an assertion or a focus marker. Not a full lexer:
     a JS regex literal holding a quote can still confuse it."""
-    return _scan_code(text, 0, python, False, html)[0]
+    return _scan_code(text, 0, python, False, html, nonnull)[0]
 
 
 def tampering_counts(path, text):
@@ -2254,8 +2264,8 @@ def _replaces_value(code, i):
     return True
 
 
-def _offline_script(text, same_origin, html=False):
-    code = code_only(text, False, html)
+def _offline_script(text, same_origin, html=False, nonnull=False):
+    code = code_only(text, False, html, nonnull)
     found = []
     literals = None
     approved = set()
@@ -2301,7 +2311,12 @@ def _offline_script(text, same_origin, html=False):
     # reading is added when the text holds either, so neither can hide a call (Codex on #33,
     # 861830e).
     if not html and ("<!--" in text or "-->" in text):
-        found += _offline_script(text, same_origin, True)
+        found += _offline_script(text, same_origin, True, nonnull)
+    # TypeScript's postfix "!" (n! / 2) makes the "/" after it a division, where JS would read a
+    # prefix "!" and a regex: when a "!" is followed by "/", the TypeScript reading is added, so
+    # neither can hide a call (Codex on #33, 05f0719).
+    if not nonnull and re.search(r"!\s*/", text):
+        found += _offline_script(text, same_origin, html, True)
     return list(dict.fromkeys(found))
 
 

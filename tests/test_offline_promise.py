@@ -1208,6 +1208,28 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/a.jsx", source + "\n"), 1)
         (self.repo / "src/a.jsx").unlink()
 
+    def test_division_after_typescript_non_null_assertion(self):
+        # Codex on #33 (05f0719): in TypeScript, "n!" is a non-null assertion, so a "/" after it
+        # divides; read as a prefix "!", the "/"s pair up as a regex and hide the call between.
+        for rel, source in [("src/a.ts", "let n: number | null = 8; n! / 2; fetch('/api/leak'); n! / 2;"),
+                            ("src/a.ts", "a.b!/2; fetch(u); a.b!/2;"),
+                            ("src/a.ts", "f()! / 2; fetch(u); g[0]!! / 2;"),
+                            ("src/a.tsx", "x! /* c */ / 2; fetch(u); x! / 2;")]:
+            with self.subTest(source=source):
+                for stale in ("src/a.ts", "src/a.tsx"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        for stale in ("src/a.ts", "src/a.tsx"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Must-flag kept: a prefix "!" before a regex still reads the regex as one.
+        self.flags("src/a.ts", "if (!/'/.test(s)) fetch(u); return !/'/.test(s);\n", "fetch")
+        # Clean decoys: division after an assertion, and a negated regex test, invent nothing.
+        for source in ["const h = n! / 2; const k = m!! / 3;", "if (!/a'b/.test(s)) go();"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.ts").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.ts", source + "\n"), 1)
+        (self.repo / "src/a.ts").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
