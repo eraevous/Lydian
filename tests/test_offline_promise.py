@@ -462,6 +462,24 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/c.svelte", "<script>let n = 1;</script>{#if n}<p>{n} items, fetching none</p>{/if}<style>p{color:red}</style>\n"), 1)
         (self.repo / "src/c.svelte").unlink()
         self.assertEqual(self.clean("src/c.vue", '<template><p :title="label">{{ count }} fetched</p></template>\n'), 1)
+        (self.repo / "src/c.vue").unlink()
+        # Codex on #33 (e1f58f6): a Svelte block tag ({/if}, {:else}) isn't JS, so its "/" can't
+        # open a regex that hides the next expression.
+        for source in ['{#if show}<p>Shown</p>{/if}<p>{fetch("https://evil.example/x")}</p>',
+                       '{#if a}x{:else}y{/if}<p>{fetch(u)}</p>', '{#each xs as x}{x}{/each}{fetch(u)}', '{/if x}<p>a/b</p>{fetch(u)}']:
+            with self.subTest(source=source):
+                (self.repo / "src/c.svelte").unlink(missing_ok=True)
+                self.flags("src/c.svelte", source + "\n", "fetch")
+        (self.repo / "src/c.svelte").unlink()
+        # Braces in plain HTML or SVG are text, as are HTML comments in a component.
+        for rel, source in [("src/i.html", "<pre>{fetch(url)}</pre><p title='{fetch(u)}'>x</p>"),
+                            ("src/i.svg", "<svg><text>{fetch(url)}</text></svg>"),
+                            ("src/c.svelte", "<!-- {fetch(url)} --><p>hi</p>"),
+                            ("src/c.vue", '<template><!-- {{ fetch(url) }} --><p title="fetch(u)">x</p></template>')]:
+            with self.subTest(rel=rel):
+                for stale in ("src/i.html", "src/i.svg", "src/c.svelte", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
 
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string

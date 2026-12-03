@@ -2175,7 +2175,7 @@ def _jsx_view(text):
     return "".join(chars)
 
 
-def _offline_web(text, same_origin, markup):
+def _offline_web(text, same_origin, markup, framework=None):
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
@@ -2193,19 +2193,28 @@ def _offline_web(text, same_origin, markup):
         bodies += [tuple(_html_unescape(v) for v in found) for found in
                    re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
         # Template expressions run when the component renders, not only in handlers (Codex on #33,
-        # a99e25f): every {...} outside <script> and <style> (Svelte {#await fetch(u)}, {x}, and
-        # Vue {{ x }}), read to its matching "}" by the JS scanner, and Vue's bound and directive
-        # attributes (:src="...", v-if="...", v-bind:title="..."). A "{" left unclosed takes the
-        # rest of the text, and the next search starts after it, so this stays linear.
-        rest = re.sub(r"(?is)<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\1\s*>|$)",
-                      lambda m: " " * len(m.group(0)), text)
-        i = rest.find("{")
-        while i >= 0:
-            end = _scan_code(rest, i + 1, False, True)[1]
-            bodies.append(rest[i + 1:max(i + 1, end - 1)])
-            i = rest.find("{", max(end, i + 1))
-        bodies += [tuple(_html_unescape(v) for v in found) for found in
-                   re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", text)]
+        # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
+        # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments
+        # (Svelte {#await fetch(u)}, {x}; Vue {{ x }}), to its matching "}" by the JS scanner, and
+        # in Vue its bound and directive attributes (:src="...", v-if="...", v-bind:title="...").
+        if framework in ("svelte", "vue"):
+            rest = re.sub(r"(?is)<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\1\s*>|$)|<!--.*?(?:-->|$)",
+                          lambda m: " " * len(m.group(0)), text)
+            i = rest.find("{")
+            while i >= 0:
+                # A Svelte block tag is not JS: {/if} is skipped whole (its "/" would open a regex
+                # that hides what follows), and {#if x}, {:else if x}, {@html x} lose the tag word.
+                close = re.compile(r"\{\s*/[\w-]*\s*\}").match(rest, i)
+                if close:
+                    i = rest.find("{", close.end())
+                    continue
+                start = re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(rest, i).end()
+                end = _scan_code(rest, start, False, True)[1]
+                bodies.append(rest[start:max(start, end - 1)])
+                i = rest.find("{", max(end, i + 1))
+            if framework == "vue":
+                bodies += [tuple(_html_unescape(v) for v in found) for found in
+                           re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:
@@ -2373,7 +2382,8 @@ def offline_promise(root, config, policy):
             found = _offline_python(text) + _absolute_urls(text)
         elif lower.endswith(OFFLINE_JS_EXT) or lower.endswith(OFFLINE_MARKUP_EXT):
             found = _offline_web(path.read_text(encoding="utf-8", errors="replace"), same_origin,
-                                 lower.endswith(OFFLINE_MARKUP_EXT))
+                                 lower.endswith(OFFLINE_MARKUP_EXT),
+                                 next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None))
         elif lower.endswith(OFFLINE_CSS_EXT):
             text = path.read_text(encoding="utf-8", errors="replace")
             found = _absolute_urls(text)
