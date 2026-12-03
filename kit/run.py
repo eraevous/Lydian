@@ -1915,6 +1915,10 @@ def _offline_python(text):
             names += [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             names += [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+            if any(a.name == "*" for a in node.names):
+                # A star import binds the module's members, forbidden ones included (from asyncio
+                # import * brings open_connection; Codex on #33, 6a204bf): count them all.
+                names += [f for f in OFFLINE_PY_FORBIDDEN if f.startswith(node.module + ".")]
         elif isinstance(node, ast.Call) and isinstance(first := (node.args[0] if node.args else next(
                 (k.value for k in node.keywords if k.arg == "name"), None)), ast.Constant) \
                 and isinstance(first.value, str):
@@ -2009,21 +2013,30 @@ def _absolute_urls(text):
     # The views not HTML-decoded (raw, and raw then CSS-decoded: every third) drop a host holding
     # "&": the decoded views read that same value with its references resolved, so the raw spelling
     # would only add a fragment like "cdn&" from cdn&#46;example.com (Codex on #33, 7380a44).
-    kinds = [(v, i % 6 >= 3, i % 3 == 0) for i, v in enumerate(views)]
-    for view, css, raw in dict.fromkeys(kinds + [(squeeze(v), css, raw) for v, css, raw in kinds]):
-        found += [f for f in _absolute_urls_raw(view, css) if not (raw and "&" in f)]
+    # A host that stops at a tab or line break is only kept from the views where that break can
+    # be a real end: the squeezed raw and quiet views (an unquoted value ends at a literal one).
+    # Elsewhere the squeezed or quiet view reads the same value whole (cdn.&#9;example.com is
+    # cdn.example.com), so the stub would be a host that doesn't exist (Codex on #33, 6a204bf).
+    kinds = [(v, i % 6 >= 3, i % 3 == 0, i % 3 == 1) for i, v in enumerate(views)]
+    for view, css, raw, split in dict.fromkeys([(v, css, raw, True) for v, css, raw, _ in kinds]
+                                               + [(squeeze(v), css, raw, d) for v, css, raw, d in kinds]):
+        found += [f for f in _absolute_urls_raw(view, css, split) if not (raw and "&" in f)]
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
     return found + _srcset_urls(text)
 
 
-def _absolute_urls_raw(text, css):
+def _absolute_urls_raw(text, css, drop_split=False):
+    def keep(m, within):
+        return not (drop_split and within[m.end(1):m.end(1) + 1] in ("\t", "\n", "\r"))
     found = [f"absolute-url {m.group(1).lower()}"
-             for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT)) for m in pattern.finditer(text)]
+             for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT))
+             for m in pattern.finditer(text) if keep(m, text)]
     for m in IMAGE_SET.finditer(text if css else ""):
+        body = _balanced_body(text, m.end())
         found += [f"absolute-url {h.group(1).lower()}"
-                  for h in re.finditer(r"[\"']\s*" + URL_HOST, _balanced_body(text, m.end()))]
+                  for h in re.finditer(r"[\"']\s*" + URL_HOST, body) if keep(h, body)]
     return found
 
 

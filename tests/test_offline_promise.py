@@ -423,6 +423,27 @@ class OfflinePromise(unittest.TestCase):
         self.config["allow"] = []
         self.flags("src/i.html", '<img src="https://cdn&#46;example.com/x">\n', "absolute-url cdn.example.com")
 
+    def test_star_imports_and_split_hosts(self):
+        # Codex on #33 (6a204bf): a star import brings in the module's forbidden members.
+        for source, what in [("from asyncio import *\nasync def f():\n    await open_connection('h', 1)\n", "asyncio.open_connection"),
+                             ("from xmlrpc import *\n", "xmlrpc.client")]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.py").unlink(missing_ok=True)
+                self.flags("src/a.py", source, what)
+        (self.repo / "src/a.py").unlink()
+        self.assertEqual(self.clean("src/a.py", "from json import *\nfrom os.path import *\n"), 1)
+        (self.repo / "src/a.py").unlink()
+        # A tab or line break inside a quoted URL is dropped by the URL parser, so the host doesn't
+        # stop there; an unquoted value still ends at a literal one.
+        self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url cdn.example.com", "reason": "logo"}]
+        for markup in ['<img src="https://cdn.&#9;example.com/x">', '<img src="https://cdn.\nexample.com/x">',
+                       '<img src="https://cdn.&NewLine;example.com/x">', "<img src=https://cdn.&#9;example.com/x>"]:
+            with self.subTest(markup=markup):
+                self.assertEqual(self.clean("src/i.html", markup + "\n"), 1)
+        (self.repo / "src/i.html").unlink()
+        self.config["allow"] = []
+        self.flags("src/i.html", "<img src=https://cdn.\talt=x>\n", "absolute-url cdn.")
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.
