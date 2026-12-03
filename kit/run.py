@@ -872,8 +872,8 @@ def _regex_can_start(code, window=False, ts=False):
         if head and head[-1] in ")]" or (word and word.start() + len(word.group(0)) == len(head)
                                          and word.group(0) not in REGEX_KEYWORDS):
             return False
-    if stripped[-1] in "(,=:[!&|?{;+-*%<>~^":
-        return True
+    if stripped[-1] in "(,=:[!&|?{;+-*%<>~^" or stripped.endswith("..."):
+        return True   # "..." spreads an expression, which may be a regex (Codex security review on #33, ac356c7)
     if stripped[-1] == "}":
         # After a block, a "/" starts a statement, so it's a regex; after an object literal
         # ({} / 2) it's division (Copilot on #29). Find the matching "{" and look before it.
