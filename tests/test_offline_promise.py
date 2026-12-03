@@ -577,6 +577,27 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
 
+    def test_meta_refresh_targets(self):
+        # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
+        for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
+                       "<meta content='5; URL = \"//evil.example/x\"' http-equiv=Refresh>",
+                       '<meta http-equiv="refresh" content=".5,https://evil.example/x">',
+                       '<meta http-equiv="&#114;efresh" content="0;url=https&#58;//evil.example/x">',
+                       '<meta http-equiv="refresh" content="0 url=\'HTTPS://evil.example\'">']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "absolute-url evil.example")
+        (self.repo / "src/i.html").unlink()
+        for source in ['<meta http-equiv="refresh" content="30">', '<meta http-equiv="refresh" content="0;url=/next.html">',
+                       '<meta name="description" content="0;url=https://evil.example/x">']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        import time
+        start = time.monotonic()
+        kit._meta_refresh_urls('<meta http-equiv=refresh content="' + "1" * 50000 + 'x' + " " * 50000 + '">')
+        self.assertLess(time.monotonic() - start, 0.5)
+
     def test_unclosed_markup_stays_linear(self):
         # A file of unclosed opening tags is read in linear time (each "<script type=" was
         # rescanned to the end of the file before).

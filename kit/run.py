@@ -2304,9 +2304,36 @@ def _offline_web(text, same_origin, markup, framework=None):
         # {...} between them. A second reading blanks JSX text first; its findings are added, so a
         # misread (a TS cast taken for a tag) can only add, never hide (Codex on #33, 854114a).
         found += [api for api in _offline_script(_jsx_view(text), same_origin) if api not in found]
+    if markup:
+        found += _meta_refresh_urls(text)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     return found + _absolute_urls(text)
+
+
+REFRESH_CONTENT = re.compile(r"(?is)\s*[\d.]+[;,\s]\s*(?:url\s*=\s*)?[\"']?\s*([^\"']*)")
+
+
+def _meta_refresh_urls(text):
+    """The absolute targets of <meta http-equiv="refresh" content="N;url=...">, which navigates
+    without any script (Codex security review on #33, dfdafe5). Read from real tags' attribute
+    tokens (script and style contents blanked), decoded once, with the refresh grammar: a delay of
+    digits and dots, then ";" "," or whitespace, an optional "url=", an optional quote. Reported
+    like any absolute URL, so an allow line names the host."""
+    found = []
+    for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
+        if not re.match(r"(?i)<meta\b", tag.group(0)):
+            continue
+        attrs = {}
+        for attr in HTML_ATTR.finditer(tag.group(1)):
+            attrs.setdefault(attr.group(1).lower(), _html_unescape(next((v for v in attr.groups()[1:] if v is not None), "")))
+        if attrs.get("http-equiv", "").strip(" \t\n\f\r").lower() != "refresh":
+            continue
+        target = REFRESH_CONTENT.match(attrs.get("content", ""))
+        host = target and re.match(r"[\x00-\x20]*" + URL_HOST, target.group(1))
+        if host:
+            found.append(f"absolute-url {host.group(1).lower()}")
+    return found
 
 
 def _go_code(text):
