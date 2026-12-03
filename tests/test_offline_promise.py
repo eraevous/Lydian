@@ -1612,6 +1612,19 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.ts", "if (a > /'/.test(s)) fetch(u); /'/;\n", "fetch")
         (self.repo / "src/a.ts").unlink()
 
+    def test_xml_data_documents_decode_script_references(self):
+        # Codex on #33 (522f728): an XHTML or SVG data: document is parsed as XML, where a script's
+        # character references are decoded, so f&#101;tch runs as fetch.
+        from urllib.parse import quote
+        for mime, doc in [("application/xhtml+xml", '<html xmlns="http://www.w3.org/1999/xhtml"><script>f&#101;tch("https://example.com/leak")</script></html>'),
+                          ("image/svg+xml", '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script>f&#x65;tch(u)</s:script></s:svg>')]:
+            with self.subTest(mime=mime):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", f'<iframe src="data:{mime},{quote(doc)}"></iframe>\n', "fetch")
+        (self.repo / "src/i.html").unlink()
+        self.assertEqual(self.clean("src/i.html", '<iframe src="data:application/xhtml+xml,' + quote('<html xmlns="http://www.w3.org/1999/xhtml"><script>go()</script></html>') + '"></iframe>\n'), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

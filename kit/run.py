@@ -3195,7 +3195,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                         found.append("data: URL nested too deeply to read (fails closed)")
                     elif isinstance(doc, list):
                         for reading in doc:
+                            # Read as HTML and as XML: an XHTML or SVG document is parsed as XML,
+                            # where a script's character references are decoded (Codex on #33,
+                            # 522f728). Both readings' findings are added.
                             found += _offline_web(reading, same_origin, True, None, False, depth + 1)
+                            found += _offline_web(reading, same_origin, True, None, False, depth + 1, xml=True)
                     else:
                         found.append(doc[0])
                 if not re.match(r"(?i)<iframe(?=[\t\n\f\r />]|$)", tag.group(0)):
