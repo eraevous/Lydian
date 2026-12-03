@@ -686,12 +686,18 @@ class OfflinePromise(unittest.TestCase):
         for source in ["export default <p>Don't <button onClick={() => fetch(url)}>Load</button> until it's ready</p>;",
                        "function* g() { yield <p>Don't <b onClick={() => fetch(u)}>x</b> it's</p>; }",
                        "async function h() { const x = await <p>Don't {fetch(u)} it's</p>; }",
-                       "switch (k) { case 1: throw <p>Don't {fetch(u)} it's</p>; }"]:
+                       "switch (k) { case 1: throw <p>Don't {fetch(u)} it's</p>; }",
+                       # Codex on #33 (96d60fe): comments between the keyword and the element.
+                       "function A() { return /* layout */ <p>Don't <button onClick={() => fetch(url)}>Load</button> until it's ready</p>; }",
+                       "function A() { return ( // note\n <p>Don't {fetch(u)} it's</p>); }",
+                       "const A = () => /* a */ /* b */ <p>Don't {fetch(u)} it's</p>;"]:
             with self.subTest(source=source[:30]):
                 (self.repo / "src/c.jsx").unlink(missing_ok=True)
                 self.flags("src/c.jsx", source + "\n", "fetch")
         (self.repo / "src/c.jsx").unlink()
         self.assertEqual(self.clean("src/c.jsx", "// a <p> note\nconst A = () => <p>fetch(url) is text</p>;\n"), 1)
+        (self.repo / "src/c.jsx").unlink()
+        self.assertEqual(self.clean("src/c.jsx", "const A = () => /* c */ <p>fetch(url) is text</p>; const ok = a<b;\n"), 1)
         import time
         start = time.monotonic()
         kit._offline_web('"\\' * 40000, False, False, None, True)

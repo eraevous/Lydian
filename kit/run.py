@@ -2161,10 +2161,10 @@ def _offline_script(text, same_origin):
     return list(dict.fromkeys(found))
 
 
-# JSX can start after an operator or bracket, or after any keyword that begins an expression
-# (export default <p>, yield <p>, await <p>, throw <p>; Codex on #33, 75f06d5). One lookbehind
-# per keyword: Python's need a fixed width.
-JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn)|(?<=\bdefault)|(?<=\byield)|(?<=\bawait)|(?<=\bcase)|(?<=\bthrow)|(?<=\btypeof)|(?<=\bvoid)|(?<=\bdelete)|(?<=\bin)|(?<=\bof)|(?<=\belse)|(?<=\bdo))\s*<(?=[A-Za-z_$>])")
+# Words after which an expression (so a JSX element) can start (export default <p>, yield <p>,
+# await <p>, throw <p>; Codex on #33, 75f06d5).
+JSX_KEYWORDS = {"return", "default", "yield", "await", "case", "throw", "typeof", "void", "delete",
+                "in", "of", "else", "do"}
 
 
 def _js_lexical_mask(text):
@@ -2173,6 +2173,7 @@ def _js_lexical_mask(text):
     mask, i, n = bytearray(len(text)), 0, len(text)
     while i < n:
         c = text[i]
+        kind = 2
         if text.startswith("//", i):
             end = text.find("\n", i)
             end = n if end < 0 else end
@@ -2180,9 +2181,11 @@ def _js_lexical_mask(text):
             end = text.find("*/", i + 2)
             end = n if end < 0 else end + 2
         elif c == "`":
+            kind = 1
             end = text.find("`", i + 1)
             end = n if end < 0 else end + 1
         elif c in "'\"":
+            kind = 1
             j = i + 1
             while j < n and text[j] not in (c, "\n"):
                 j += 2 if text[j] == "\\" else 1
@@ -2194,9 +2197,33 @@ def _js_lexical_mask(text):
         else:
             i += 1
             continue
-        mask[i:end] = b"\x01" * (end - i)
+        mask[i:end] = bytes([kind]) * (end - i)
         i = end
     return mask
+
+
+def _jsx_can_start(text, mask, previous, j):
+    """Whether the "<" at j can open a JSX element: the last character before it that is not
+    whitespace or comment (comments between are fine: return /* x */ <p>; Codex on #33, 96d60fe)
+    is an operator or opening bracket, or ends an expression keyword, or there is none."""
+    k = previous[j]
+    if k < 0:
+        return True
+    if text[k] in "(,=:[!&|?{};>":
+        return True
+    word = re.search(r"(?<![\w$.])[A-Za-z_$][\w$]*$", text[max(0, k - 15):k + 1])
+    return bool(word) and word.group(0) in JSX_KEYWORDS
+
+
+def _previous_significant(text, mask):
+    """For each position, the index of the last character before it that is neither whitespace nor
+    inside a comment (-1 if none). One pass."""
+    previous, last = [0] * len(text), -1
+    for i, c in enumerate(text):
+        previous[i] = last
+        if mask[i] != 2 and not c.isspace():
+            last = i
+    return previous
 
 
 def _jsx_view(text, lexical=False):
@@ -2208,7 +2235,9 @@ def _jsx_view(text, lexical=False):
     chars, n = list(text), len(text)
     # With lexical, a "<" inside a comment, string or template literal starts no element (Codex on
     # #33, 66dfd15); callers keep both readings, so neither can hide what the other sees.
-    outside = _js_lexical_mask(text) if lexical else None
+    mask = _js_lexical_mask(text)
+    outside = mask if lexical else None
+    previous = _previous_significant(text, mask)
     regions = [(0, n)]
     # Each region is read again for JSX, so the total read grows with nesting depth: past a budget
     # far above any real component, the file fails closed rather than slowing the run down.
@@ -2219,10 +2248,10 @@ def _jsx_view(text, lexical=False):
         if budget < 0:
             raise ValueError("JSX nested too deeply to read")
         i = lo
-        for start in JSX_START.finditer(text, lo, hi):
-            j = text.index("<", start.start())
-            if j < i or (outside is not None and outside[j]):
-                continue          # inside an element already read, or not code
+        for start in re.compile(r"<(?=[A-Za-z_$>])").finditer(text, lo, hi):
+            j = start.start()
+            if j < i or (outside is not None and outside[j]) or not _jsx_can_start(text, mask, previous, j):
+                continue          # inside an element already read, not code, or not an expression start
             depth, mode = 0, "tag"
             while j < n:
                 if mode == "tag":
