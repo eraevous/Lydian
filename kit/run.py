@@ -1952,6 +1952,8 @@ ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|bac
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
 # security review on #33, bc44b3c).
 SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
+# A link's ping attribute lists URLs that are POSTed to when it is followed (Codex on #33, 7caa9dc).
+PING = re.compile(r"(?i)(?<![\w-])ping\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\s\"'>]+))")
 ABSOLUTE_CSS = re.compile(r"(?i)(?:url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
 # Whitespace and comments between the keyword and the string, written so no character can be
 # matched two ways (CodeQL flagged exponential backtracking in /\*.*?\*/ repeated): one whitespace
@@ -2133,7 +2135,7 @@ def _absolute_urls(text):
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
-    return found + _srcset_urls(text)
+    return found + _srcset_urls(text) + _ping_urls(text)
 
 
 def _absolute_urls_raw(text, css, drop_split=False):
@@ -2163,6 +2165,20 @@ def _srcset_urls(text):
             # A URL parser drops leading C0 controls and spaces from each candidate (Codex security
             # review on #33, 1430e3c).
             host = re.match(r"[\x00-\x20]*" + URL_HOST, candidate)
+            if host:
+                found.append(f"absolute-url {host.group(1).lower()}")
+    return found
+
+
+def _ping_urls(text):
+    """The absolute targets of every ping attribute: the value is decoded once and split on ASCII
+    whitespace (tabs and line breaks included), and each token read as the URL parser reads it,
+    edge spaces and controls stripped. Reported like any absolute URL."""
+    found = []
+    for m in PING.finditer(text):
+        raw = next(g for g in m.groups() if g is not None)
+        for token in _html_unescape(raw).split():
+            host = re.match(URL_HOST, token.strip(URL_STRIP))
             if host:
                 found.append(f"absolute-url {host.group(1).lower()}")
     return found

@@ -906,6 +906,21 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.html", "<style/><script>fetch(u)</script></style>\n"), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_ping_attribute_urls(self):
+        # Codex on #33 (7caa9dc): a link's ping list is POSTed to when it is followed; every
+        # whitespace-separated URL in it is read, decoded once.
+        for source in ['<a href="/next" ping="https://telemetry.example.com/ping">Next</a>',
+                       '<a href="/next" ping="/local https://telemetry.example.com/ping">Next</a>',
+                       "<a href=/next ping=//telemetry.example.com/p>Next</a>",
+                       '<area href="/x" PING="/a&#9;https&#58;//telemetry.example.com/p">']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "absolute-url telemetry.example.com")
+        # Clean decoy: same-origin ping targets.
+        (self.repo / "src/i.html").unlink()
+        self.assertEqual(self.clean("src/i.html", '<a href="/next" ping="/ping /audit">Next</a>\n'), 1)
+        (self.repo / "src/i.html").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
