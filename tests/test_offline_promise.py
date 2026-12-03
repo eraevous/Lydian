@@ -641,6 +641,19 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
 
+    def test_end_tags_with_attributes_or_slash(self):
+        # Codex on #33 (28c4a20): an end tag ends at "</script" plus whitespace, "/" or ">", and
+        # runs to its ">"; anything after it is a new element.
+        for source in ['<script type="text/plain">demo</script data-x><script>fetch(url)</script>',
+                       '<script type="text/plain">demo</script/><script>fetch(url)</script>',
+                       '<textarea>x</textarea data-y><button onclick="fetch(u)">b</button>',
+                       '<style>a{}</STYLE x><script>fetch(u)</script>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+        self.assertEqual(self.clean("src/i.html", '<script type="text/plain">fetch(u)</scripts></script data-x>\n'), 1)
+
     def test_srcdoc_escaped_callees_and_vue_dynamic_arguments(self):
         # Codex security review on #33 (2367ade).
         for rel, source, what in [("src/i.html", "<iframe srcdoc=\"<script>fetch('https://evil/x')</script>\"></iframe>", "fetch"),

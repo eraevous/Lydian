@@ -2319,14 +2319,16 @@ def _type_parameters(text, name):
         re.compile(r"\s+[A-Za-z_$][\w$]*\s*(?:,|=|extends\b|>)").match(text, name.end()))
 
 
-MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3\s*>|$))"
-                          r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea\s*>|$))"
+# An end tag ends a raw-text element at "</name" followed by whitespace, "/" or ">", and runs to
+# its ">" (</script data-x>, </script/>; Codex on #33, 28c4a20), as the browser reads it.
+MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3(?=[\s/>])[^>]*>?|$))"
+                          r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))"
                           r"|(<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?)")
-SCRIPT_ELEMENT = re.compile(r"(?is)<script\b((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script\s*>|$)|$)")
+SCRIPT_ELEMENT = re.compile(r"(?is)<script\b((?>(?:[^>\"']|\"[^\"]*\"|'[^']*'|[\"'])*))(?:>(.*?)(?:</script(?=[\s/>])[^>]*>?|$)|$)")
 # The same parts with no textarea branch (a never-matching group keeps the numbering): where
 # <textarea> is an ordinary element (inline SVG or MathML, an .svg file), its children parse.
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
-    r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea\s*>|$))", "|((?!))"))
+    r"|(<textarea\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))", "|((?!))"))
 assert MARKUP_PARTS_NO_TEXTAREA.groups == MARKUP_PARTS.groups and "textarea" not in MARKUP_PARTS_NO_TEXTAREA.pattern
 JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
             "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
@@ -2353,7 +2355,7 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
             # Only the contents: the opening tag stays readable, and the closing tag stays so the
             # element still ends where it did.
             head = re.match(r"(?is)<(?:script|style|textarea)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
-            tail = re.search(r"(?is)</(?:script|style|textarea)\s*>$", m.group(0))
+            tail = re.search(r"(?is)</(?:script|style|textarea)(?=[\s/>])[^>]*>?$", m.group(0))
             end = len(m.group(0)) - (len(tail.group(0)) if tail else 0)
             return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):max(len(head), end)]) + m.group(0)[max(len(head), end):]
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
