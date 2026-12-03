@@ -778,6 +778,10 @@ def guard_result(findings, ctx, cleared_by, cases, how):
 
 REGEX_KEYWORDS = ("return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw",
                   "case", "do", "else", "yield", "await")
+# A "/" after these starts a regex too: a new statement after break, continue or debugger (a
+# division can't follow them), and an expression after export default or extends (Codex security
+# review on #33, 5d8f9ee). Kept apart from REGEX_KEYWORDS, which also marks expression positions.
+REGEX_STATEMENT_KEYWORDS = ("break", "continue", "debugger", "default", "extends")
 
 
 def _function_expression_head(before, floor=None):
@@ -935,7 +939,7 @@ def _regex_can_start(code, window=False):
     j = word.start()
     while j and stripped[j - 1].isspace():
         j -= 1
-    return not (j and stripped[j - 1] == ".") and word.group(0) in REGEX_KEYWORDS
+    return not (j and stripped[j - 1] == ".") and word.group(0) in REGEX_KEYWORDS + REGEX_STATEMENT_KEYWORDS
 
 
 JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
@@ -2324,7 +2328,7 @@ def _previous_significant(text, mask):
     return previous
 
 
-def _jsx_view(text, lexical=False):
+def _jsx_view(text, lexical=False, generic_extends=True):
     """The text with JSX text nodes blanked (newlines kept) and everything else as it was: tags,
     attribute values and {...} expressions stay, so the JS scanner reads them as code and strings.
     Each {...} container is a region of its own, searched for JSX in turn, so text nested in one
@@ -2357,7 +2361,7 @@ def _jsx_view(text, lexical=False):
                         j, depth, mode = j + 2, depth + 1, "children"
                         continue
                     name = re.compile(r"<[A-Za-z_$][\w.$:-]*").match(text, j)
-                    if not name or (not depth and _type_parameters(text, name)):
+                    if not name or (not depth and _type_parameters(text, name, generic_extends)):
                         break
                     j, mode = name.end(), "attrs"
                 elif mode == "attrs":
@@ -2407,14 +2411,14 @@ def _jsx_view(text, lexical=False):
     return "".join(chars)
 
 
-def _type_parameters(text, name):
+def _type_parameters(text, name, generic_extends=True):
     """Whether "<Name" opens TypeScript type parameters (a generic arrow) rather than a JSX
     element: <T,>, <T extends U>, <T = unknown> (Codex on #33, 2367ade), and <const T,>. None of
     these can start JSX, and reading one as an element would blank the code after it. Comments
     may stand anywhere whitespace may (<T /* item */,>; Codex on #33, 9e28d35); one not closed
     within a short window counts as type parameters, the reading that blanks nothing."""
     i = _skip_trivia(text, name.end())
-    if i is None or re.compile(r",|=|extends\b").match(text, i):
+    if i is None or re.compile(r",|=|extends\b" if generic_extends else r",|=").match(text, i):
         return True
     if name.group(0) != "<const" or i == name.end():
         return False
@@ -2836,6 +2840,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # like a string can't hide an element from the first.
         try:
             views = [_jsx_view(text), _jsx_view(text, lexical=True)]
+            # "<panel extends>" is JSX with a prop named extends, while "<T extends U>(x) =>" is a
+            # generic arrow; TypeScript tries the one and falls back to the other. Both are read:
+            # the readings below take extends as a prop (Codex security review on #33, 5d8f9ee).
+            if re.search(r"<\s*[A-Za-z_$][\w$]*\s+extends\b", text):
+                views += [_jsx_view(text, generic_extends=False), _jsx_view(text, lexical=True, generic_extends=False)]
         except ValueError:
             found.append("JSX nested too deeply to read (fails closed)")
         else:
