@@ -1353,8 +1353,12 @@ class OfflinePromise(unittest.TestCase):
             with self.subTest(source=source):
                 (self.repo / "src/c.vue").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
-        # Must-flag: dynamic arguments in attribute names, including quotes inside the argument.
+        # Must-flag: dynamic arguments in attribute names, including quotes inside the argument
+        # and a call after an indexed access (Codex on #33, efb95a8: Vue reads the argument to the
+        # end of the attribute name, not to the first "]").
         for source in ['<template><b :[fetch(u)]="x">a</b></template>',
+                       '<template><div :[(keys[0],fetch(url),name)]="value"></div></template>',
+                       "<template><div v-bind:[a[b[0]]+fetch(u)].prop='v'></div></template>",
                        "<template><b class=\"c\" v-bind:[fetch('u')]=\"x\">a</b></template>",
                        '<template><b @[fetch(u)]="go">a</b></template>',
                        '<template><b #[fetch(u)]>a</b></template>']:

@@ -3019,9 +3019,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
                     # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
                     # Only in a tag's attribute names: other attributes' quoted values are blanked
-                    # first, and text nodes are not read (Codex on #33, 2ae3a23).
+                    # first, and text nodes are not read (Codex on #33, 2ae3a23). Vue reads the
+                    # argument to the end of the attribute name, not to the first "]"
+                    # (:[(keys[0],fetch(u))]; Codex on #33, efb95a8): the whole name after "[" is
+                    # read, modifiers and the closing "]" included, which can only add.
                     bodies += [_html_unescape(arg) for tag in HTML_TAG.finditer(rest) for arg in
-                               re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", re.sub(
+                               re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\t\n\f\r >=]*)", re.sub(
                                    r"=[\t\n\f\r ]*(?:\"[^\"]*\"|'[^']*')", lambda v: " " * len(v.group(0)), tag.group(1)))]
                     # Only a tag's attributes are directives: the same words in a text node or in
                     # another attribute's value are displayed, not run (Codex on #33, 377f423).
