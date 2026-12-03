@@ -1069,6 +1069,10 @@ def _scan_code(text, i, python, nested, html=False, ts=False):
             except _NeedsMore:
                 size *= 4
         return _regex_can_start(code[:end], ts=ts)
+    if not python and not nested and i == 0 and text.startswith("#!"):
+        # A leading hashbang line is a comment in JavaScript (Codex on #33, 21e209e).
+        line = JS_LINE_END.search(text)
+        i = line.start() if line else n
     while i < n:
         c = text[i]
         if nested and python and spec:

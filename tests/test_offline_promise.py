@@ -1505,6 +1505,20 @@ class OfflinePromise(unittest.TestCase):
                 self.flags("src/i.html", source + "\n", "fetch")
         (self.repo / "src/i.html").unlink()
 
+    def test_hashbang_is_a_comment(self):
+        # Codex on #33 (21e209e): a leading "#!" line is a comment in JavaScript, so a backtick in
+        # it opens no template literal that hides the code after it.
+        for rel in ("src/a.js", "src/a.mjs"):
+            with self.subTest(rel=rel):
+                for stale in ("src/a.js", "src/a.mjs"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, "#!/usr/bin/env node `\nfetch('/api/leak');\n// `\n", "fetch")
+        for stale in ("src/a.js", "src/a.mjs"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Clean decoy: a call spelled in the hashbang line itself is a comment.
+        self.assertEqual(self.clean("src/a.js", "#!/usr/bin/env node fetch(u)\nconst a = 1;\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
