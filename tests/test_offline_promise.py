@@ -612,6 +612,38 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
 
+    def test_tag_like_strings_in_framework_expressions(self):
+        # Codex on #33 (974957c): a "<style>", "<script>" or "<!--" spelled in a string inside a
+        # template expression is no element or comment, so it can't blank the code after it.
+        for rel, source in [("src/c.vue", '<template><p>{{ "<style>" }}</p>{{ fetch(url) }}</template>'),
+                            ("src/c.vue", "<template><p>{{ '<!--' }}</p><b @click=\"fetch(u)\">x</b></template>"),
+                            ("src/c.vue", '<template><p>{{ "<script>" }}</p>{{ fetch(url) }}</template>'),
+                            ("src/c.svelte", '<p>{"<style>"}</p>{fetch(url)}'),
+                            ("src/c.svelte", "<p>{'<!--'}</p><button on:click={() => fetch(u)}>x</button>")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # Clean decoy: a real comment or style element still hides nothing and runs nothing, and
+        # the tag-like string itself is no network use.
+        for rel, source in [("src/c.vue", '<template><p>{{ "<style>" }}</p><!-- {{ fetch(u) }} --></template>'),
+                            ("src/c.svelte", '<p>{"<style>"}</p><!-- {fetch(u)} -->')]:
+            with self.subTest(source=source):
+                for stale in ("src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        # Many tag-like strings stay linear: the markup after each is matched only where it is
+        # used (measured as growth, so a slow runner doesn't fail it).
+        import time
+
+        def cost(framework, unit, n):
+            start = time.monotonic()
+            kit._offline_web(unit * n, False, True, framework)
+            return time.monotonic() - start
+        for framework, unit in [("vue", '<p>{{ "<style>" }}</p>'), ("svelte", '{"<!--"}<b>')]:
+            small, large = cost(framework, unit, 1500), cost(framework, unit, 6000)
+            self.assertLess(large, 8 * small + 0.5)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',

@@ -2352,13 +2352,19 @@ def _self_closing(tag):
     return bool(re.search(r"(?:^<[A-Za-z][^\s/>\"']*|[\s\"'])/>$", tag))
 
 
-def _markup_parts(text, textarea):
+def _markup_parts(text, textarea, expressions=None):
     """MARKUP_PARTS matches over text. textarea=True or False: <textarea> is raw text everywhere or
     nowhere. textarea="html": it is raw text except inside an open <svg> or <math> element, where it
     is an ordinary element whose children parse (Codex on #33, 70754a9: an SVG elsewhere in the page
     changes nothing). Open foreign elements are kept as a stack: a close pops only an element that
     is open (a stray </math> inside <svg> closes nothing). Breakouts and integration points are not
-    modelled, so the reading errs toward foreign, where more is read."""
+    modelled, so the reading errs toward foreign, where more is read.
+    With expressions ("vue" or "svelte"), a template expression ({{ }} or { }) found before any
+    markup is skipped to its close by the JS scanner, so a "<style>" or "<!--" in a string there
+    is no element (Codex on #33, 974957c)."""
+    if expressions:
+        yield from _markup_parts_around(text, textarea, "{{" if expressions == "vue" else "{")
+        return
     if textarea != "html":
         yield from (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).finditer(text)
         return
@@ -2378,6 +2384,32 @@ def _markup_parts(text, textarea):
                     count[foreign[-1]] -= 1
                     if foreign.pop() == tag:
                         break
+
+
+MARKUP_START = re.compile(r"<[A-Za-z/!?]")
+
+
+def _markup_parts_around(text, textarea, opener):
+    # Every markup part starts at "<" and a letter, "/", "!" or "?", and one always matches there,
+    # so the next start is found cheaply and the full (possibly long) match is run only at a start
+    # that comes before the next expression: a "<style>" in each of many strings would otherwise
+    # be matched to the end of the file each time.
+    parts = MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA
+    pos, tag, brace = 0, -2, -2   # each next start is kept until passed, so the walk stays linear
+    while True:
+        if tag != -1 and tag < pos:
+            found = MARKUP_START.search(text, pos)
+            tag = found.start() if found else -1
+        if brace != -1 and brace < pos:
+            brace = text.find(opener, pos)
+        if brace >= 0 and (tag < 0 or brace < tag):
+            pos = max(_scan_code(text, brace + len(opener), False, True)[1], brace + len(opener))
+            continue
+        if tag < 0:
+            return
+        m = parts.match(text, tag)
+        yield m
+        pos = m.end()
 
 
 def _vue_pre_spans(rest):
@@ -2423,7 +2455,7 @@ def _blank_spans(text, spans):
     return "".join(out) + text[last:]
 
 
-def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, textarea=True):
+def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, textarea=True, expressions=None):
     """The markup with HTML comments blanked (line breaks kept), read left to right so a "<!--"
     inside a <script> or <style> element or a quoted attribute value opens nothing: those are
     consumed whole first (Codex on #33, f79c0d8). With scripts, <script> and <style> elements are
@@ -2442,7 +2474,7 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
         return m.group(0) if keep else re.sub(r"[^\n]", " ", m.group(0))
     out, last = [], 0
-    for m in _markup_parts(text, textarea):
+    for m in _markup_parts(text, textarea, expressions):
         out += [text[last:m.start()], blank(m)]
         last = m.end()
     return "".join(out) + text[last:]
@@ -2461,101 +2493,112 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
         # Svelte and Vue parse a textarea's contents themselves (expressions included), so it is
         # kept whole there; only inline SVG or MathML, or an .svg file, makes it an ordinary element.
         textarea = "html" if plain else bool(framework)
-        live = _markup_mask(text, rcdata=plain, textarea=textarea)
-        if framework == "vue":
-            # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs.
-            pre = _vue_pre_spans(_markup_mask(text, scripts=True))
-        # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
-        # (<script data-note=">">; Codex on #33, 781ce81).
-        # In HTML and SVG, a <script> whose type isn't JavaScript or "module" is a data block and never runs
-        # (type="text/plain", "text/x-template"; Codex on #33, dfdafe5). The type is decoded, its
-        # parameters dropped and its case folded, as the browser does; no type, or an empty one, is JS.
-        bodies = []
-        # The opening tag's attributes are read atomically and an unclosed tag runs to the end,
-        # so a file of unclosed "<script type=" stays linear (each one rescanned to the end before).
-        # Scripts are found by walking markup tokens, so "<script" inside another tag's quoted
-        # value is skipped with that tag (<div title="<script>...">; Codex on #33, 59fd21c).
-        scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea)
-                   if m.group(2) and m.group(3).lower() == "script"]
-        if framework == "vue":
-            # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
-            # elements were taken above, so a v-pre span can't hide one.
-            live = _blank_spans(live, pre)
-        for script in scripts:
-            kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
-                         if attr.group(1).lower() == "type"), None)
-            kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
-            # Svelte and Vue compile every <script> block in a component, whatever its type.
-            if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
-                bodies.append(script.group(2))
-        # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
-        # matching "}" (Codex on #33, 781ce81).
-        for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live):
-            # Balanced with the JS scanner itself, so a "}" in a comment, string or regex literal
-            # doesn't close it (on:click={() => /}/.test(v) && fetch(u)}; Codex on #33, 6de6e66).
-            end = _scan_code(live, m.end(), False, True)[1]
-            bodies.append(live[m.end():max(m.end(), end - 1)])
-        # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
-        if framework:
-            bodies += [tuple(_html_unescape(v) for v in found) for found in
-                       re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)]
-        else:
-            # In plain HTML and SVG a handler is an attribute of a real tag: read each tag's
-            # attributes in order, so "onclick=..." inside another attribute's value or in text is
-            # inert (Codex on #33, 8af81e0). A tag ends where the browser ends it, at a ">" outside
-            # quotes. Svelte and Vue keep the broad search above: a ">" inside {...} would cut a tag
-            # short there and hide the handlers after it.
-            # Script and style contents are raw text, not markup: a tag spelled inside a string
-            # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
-            for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
-                for attr in HTML_ATTR.finditer(tag.group(1)):
-                    if HANDLER_NAME.match(attr.group(1)):
-                        bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
-        # Template expressions run when the component renders, not only in handlers (Codex on #33,
-        # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
-        # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments
-        # (Svelte {#await fetch(u)}, {x}; Vue {{ x }}), to its matching "}" by the JS scanner, and
-        # in Vue its bound and directive attributes (:src="...", v-if="...", v-bind:title="...").
-        if framework in ("svelte", "vue"):
-            rest = _markup_mask(text, scripts=True)
+        # Two readings in Svelte and Vue: markup first (a "<" in an expression can't open a tag
+        # that hides code), and expressions first (a "<style>" or "<!--" in an expression's string
+        # can't open an element or comment that hides code; Codex on #33, 974957c). The second
+        # reading's bodies are added, so either misreading can only add.
+        def read(expr):
+            live = _markup_mask(text, rcdata=plain, textarea=textarea, expressions=expr)
             if framework == "vue":
-                rest = _blank_spans(rest, pre)
-            scan = rest
+                # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs.
+                pre = _vue_pre_spans(_markup_mask(text, scripts=True, expressions=expr))
+            # The opening tag is read quote-aware, so a ">" in an attribute value doesn't end it
+            # (<script data-note=">">; Codex on #33, 781ce81).
+            # In HTML and SVG, a <script> whose type isn't JavaScript or "module" is a data block and never runs
+            # (type="text/plain", "text/x-template"; Codex on #33, dfdafe5). The type is decoded, its
+            # parameters dropped and its case folded, as the browser does; no type, or an empty one, is JS.
+            bodies = []
+            # The opening tag's attributes are read atomically and an unclosed tag runs to the end,
+            # so a file of unclosed "<script type=" stays linear (each one rescanned to the end before).
+            # Scripts are found by walking markup tokens, so "<script" inside another tag's quoted
+            # value is skipped with that tag (<div title="<script>...">; Codex on #33, 59fd21c).
+            scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea, expr)
+                       if m.group(2) and m.group(3).lower() == "script"]
             if framework == "vue":
-                # Vue interpolates {{ }} only in text, so walk left to right: a tag (its quoted
-                # values included) is skipped whole, so {{ }} in an attribute is text (Codex on #33,
-                # f79c0d8), and {{ }} is read to its close by the JS scanner before any "<" inside
-                # it can be taken for a tag ({{ a <b ? fetch(u) : v }}; Codex on #33, 8af81e0).
-                pos, scan = 0, ""   # nothing left for the single-brace loop below
-                while (m := VUE_PARTS.search(rest, pos)):
-                    if m.group(0) == "{{":
-                        end = _scan_code(rest, m.end(), False, True)[1]
-                        bodies.append(rest[m.end():max(m.end(), end - 1)])
-                        pos = max(end, m.end())
-                    else:
-                        pos = m.end()
-            # Svelte's single-brace expressions (Vue's were read above, and in Vue a single brace is
-            # text; Codex on #33, 9fb9707).
-            brace = "{"
-            i = scan.find(brace)
-            while i >= 0:
-                # A Svelte block tag is not JS: {/if} is skipped whole (its "/" would open a regex
-                # that hides what follows), and {#if x}, {:else if x}, {@html x} lose the tag word.
-                close = framework == "svelte" and re.compile(r"\{\s*/[\w-]*\s*\}").match(scan, i)
-                if close:
-                    i = scan.find(brace, close.end())
-                    continue
-                start = re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(scan, i).end()
-                end = _scan_code(scan, start, False, True)[1]
-                bodies.append(scan[start:max(start, end - 1)])
-                i = scan.find(brace, max(end, i + 1))
-            if framework == "vue":
-                # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
-                # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
-                bodies += [_html_unescape(arg) for arg in
-                           re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
+                # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
+                # elements were taken above, so a v-pre span can't hide one.
+                live = _blank_spans(live, pre)
+            for script in scripts:
+                kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
+                             if attr.group(1).lower() == "type"), None)
+                kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
+                # Svelte and Vue compile every <script> block in a component, whatever its type.
+                if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
+                    bodies.append(script.group(2))
+            # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
+            # matching "}" (Codex on #33, 781ce81).
+            for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live):
+                # Balanced with the JS scanner itself, so a "}" in a comment, string or regex literal
+                # doesn't close it (on:click={() => /}/.test(v) && fetch(u)}; Codex on #33, 6de6e66).
+                end = _scan_code(live, m.end(), False, True)[1]
+                bodies.append(live[m.end():max(m.end(), end - 1)])
+            # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
+            if framework:
                 bodies += [tuple(_html_unescape(v) for v in found) for found in
-                           re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]
+                           re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)]
+            else:
+                # In plain HTML and SVG a handler is an attribute of a real tag: read each tag's
+                # attributes in order, so "onclick=..." inside another attribute's value or in text is
+                # inert (Codex on #33, 8af81e0). A tag ends where the browser ends it, at a ">" outside
+                # quotes. Svelte and Vue keep the broad search above: a ">" inside {...} would cut a tag
+                # short there and hide the handlers after it.
+                # Script and style contents are raw text, not markup: a tag spelled inside a string
+                # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
+                for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
+                    for attr in HTML_ATTR.finditer(tag.group(1)):
+                        if HANDLER_NAME.match(attr.group(1)):
+                            bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
+            # Template expressions run when the component renders, not only in handlers (Codex on #33,
+            # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
+            # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments
+            # (Svelte {#await fetch(u)}, {x}; Vue {{ x }}), to its matching "}" by the JS scanner, and
+            # in Vue its bound and directive attributes (:src="...", v-if="...", v-bind:title="...").
+            if framework in ("svelte", "vue"):
+                rest = _markup_mask(text, scripts=True, expressions=expr)
+                if framework == "vue":
+                    rest = _blank_spans(rest, pre)
+                scan = rest
+                if framework == "vue":
+                    # Vue interpolates {{ }} only in text, so walk left to right: a tag (its quoted
+                    # values included) is skipped whole, so {{ }} in an attribute is text (Codex on #33,
+                    # f79c0d8), and {{ }} is read to its close by the JS scanner before any "<" inside
+                    # it can be taken for a tag ({{ a <b ? fetch(u) : v }}; Codex on #33, 8af81e0).
+                    pos, scan = 0, ""   # nothing left for the single-brace loop below
+                    while (m := VUE_PARTS.search(rest, pos)):
+                        if m.group(0) == "{{":
+                            end = _scan_code(rest, m.end(), False, True)[1]
+                            bodies.append(rest[m.end():max(m.end(), end - 1)])
+                            pos = max(end, m.end())
+                        else:
+                            pos = m.end()
+                # Svelte's single-brace expressions (Vue's were read above, and in Vue a single brace is
+                # text; Codex on #33, 9fb9707).
+                brace = "{"
+                i = scan.find(brace)
+                while i >= 0:
+                    # A Svelte block tag is not JS: {/if} is skipped whole (its "/" would open a regex
+                    # that hides what follows), and {#if x}, {:else if x}, {@html x} lose the tag word.
+                    close = framework == "svelte" and re.compile(r"\{\s*/[\w-]*\s*\}").match(scan, i)
+                    if close:
+                        i = scan.find(brace, close.end())
+                        continue
+                    start = re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(scan, i).end()
+                    end = _scan_code(scan, start, False, True)[1]
+                    bodies.append(scan[start:max(start, end - 1)])
+                    i = scan.find(brace, max(end, i + 1))
+                if framework == "vue":
+                    # A dynamic argument is an expression in the attribute's name (:[fetch(u)]="v",
+                    # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
+                    bodies += [_html_unescape(arg) for arg in
+                               re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
+                    bodies += [tuple(_html_unescape(v) for v in found) for found in
+                               re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]
+            return bodies
+
+        bodies = read(None)
+        if framework:
+            known = set(bodies)
+            bodies += [body for body in read(framework) if body not in known]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:
