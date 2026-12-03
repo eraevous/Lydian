@@ -872,26 +872,69 @@ def _matching_open(text, close, floor=0):
 GLOBAL_THIS_FETCH = re.compile(r"(?<![\w$.])this\s*(?:\?\.|\.)\s*fetch(?![\w$])|[{}]")
 
 
+class _ClassBody:
+    """Reads a class body forward from its "{" and tells whether a position at the body's own
+    level sits in a computed member key ([key]), which runs in the enclosing scope, rather than in
+    a field initializer, parameter list, method body or static block, which use the class or
+    instance this (Codex on #33, 9c7df6a). Positions are asked in increasing order, so each
+    character is read once."""
+
+    def __init__(self, code, start):
+        self.code, self.at, self.depth, self.key, self.init, self.params = code, start + 1, 0, False, False, False
+
+    def in_key(self, pos):
+        code = self.code
+        while self.at < pos:
+            c = code[self.at]
+            if c in "([{":
+                if not self.depth:
+                    self.key = c == "[" and not (self.init or self.params)
+                    self.params = self.params or c == "("
+                self.depth += 1
+            elif c in ")]}":
+                self.depth = max(0, self.depth - 1)
+                if not self.depth and c == "}":
+                    self.key = self.init = self.params = False   # a method body or static block ended
+            elif not self.depth and c == ";":
+                self.key = self.init = self.params = False
+            elif not self.depth and c == "=" and code[self.at + 1:self.at + 2] not in ("=", ">") and \
+                    code[self.at - 1:self.at] not in ("=", "!", "<", ">"):
+                self.init = True
+            self.at += 1
+        return bool(self.depth) and self.key
+
+
 def _global_this_fetch(text):
     """Whether a classic script's code reads this.fetch where "this" is the global object: outside
-    every function and class body. A "{" opens a function body after ")" whose "(" follows
-    anything but if, for, while, switch, catch or with (a method or function head), and a class
-    body after a class head. An arrow function's body keeps the enclosing this, and any other "{"
-    is a block or object literal, where this is still the global object."""
-    code, stack = code_only(text, False), []
+    every function body and every class member but its computed key. A "{" opens a function body
+    after ")" whose "(" follows anything but if, for, while, switch, catch or with (a method or
+    function head), and a class body after a class head. An arrow function's body keeps the
+    enclosing this, and any other "{" is a block or object literal, where this is still the global
+    object."""
+    code, stack = code_only(text, False), []   # entries: (kind, open index, _ClassBody or None)
     for m in GLOBAL_THIS_FETCH.finditer(code):
         if m.group(0) == "}":
             if stack:
                 stack.pop()
-        elif m.group(0) == "{":
+            continue
+        if m.group(0) == "{":
             before = code[max(0, m.start() - 2048):m.start()].rstrip()
-            scoped = not before.endswith("=>") and bool(re.search(r"(?<![\w$.])class(?![\w$])[^;{}]*$", before[-1024:]))
-            if not scoped and not before.endswith("=>") and before.endswith(")"):
-                k = _matching_open(before, len(before) - 1, max(0, len(before) - 1024))
-                word = _trailing_word(before[:k].rstrip()) if k >= 0 else None
-                scoped = not (word and word.group(0) in ("if", "for", "while", "switch", "catch", "with"))
-            stack.append(scoped)
-        elif not any(stack):
+            kind = "block"
+            if not before.endswith("=>"):
+                if re.search(r"(?<![\w$.])class(?![\w$])[^;{}]*$", before[-1024:]):
+                    kind = "class"
+                elif before.endswith(")"):
+                    k = _matching_open(before, len(before) - 1, max(0, len(before) - 1024))
+                    word = _trailing_word(before[:k].rstrip()) if k >= 0 else None
+                    if not (word and word.group(0) in ("if", "for", "while", "switch", "catch", "with")):
+                        kind = "function"
+            stack.append((kind, m.start(), _ClassBody(code, m.start()) if kind == "class" else None))
+            continue
+        if any(kind == "function" for kind, _, _ in stack):
+            continue
+        # Each class body between here and the top level must hold this point in a computed key.
+        if all(body.in_key(stack[i + 1][1] if i + 1 < len(stack) else m.start())
+               for i, (kind, _, body) in enumerate(stack) if kind == "class"):
             return True
     return False
 
