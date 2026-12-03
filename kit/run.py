@@ -2230,10 +2230,13 @@ ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|bac
                            r"\s*=\s*\\?[\"'`]?\s*" + URL_HOST)
 # DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
 # in an object literal, new Audio/Image/Worker(...) and importScripts(...) (fresh-context review,
-# HO-LYD-20261202-4P34).
+# HO-LYD-20261202-4P34). A quoted key is the same property, and a global receiver (self.importScripts,
+# new window.Worker) the same function (Codex security review on #33, 515de2d).
+_GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)\s*\??\.\s*)*"
 ABSOLUTE_LOADER = re.compile(r"(?:\bsetAttribute\s*\(\s*[\"'`](?:src|href|action|formaction|poster|data|background|manifest)"
-                             r"[\"'`]\s*,|(?<![\w$])(?:src|href)\s*:|\bnew\s+(?:Audio|Image|Worker|SharedWorker)\s*\(|"
-                             r"(?<![\w$.])importScripts\s*\()\s*[\"'`]\s*" + URL_HOST)
+                             r"[\"'`]\s*,|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)\s*:|"
+                             r"\bnew\s+" + _GLOBAL_RECEIVER + r"(?:Audio|Image|Worker|SharedWorker)\s*\(|"
+                             r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts\s*\()\s*[\"'`]\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
@@ -2289,8 +2292,12 @@ def _balanced_body(text, start, open_="(", close=")"):
     return text[start:]
 GO_CLIENT = ("Get", "Head", "Post", "PostForm", "NewRequest", "NewRequestWithContext", "Client",
              "DefaultClient", "DefaultTransport", "Transport")
+# LookupPort parses a port without a resolver, so it isn't here (Codex on #33, 515de2d); a
+# Resolver's lookups are, through net.Resolver or net.DefaultResolver (Codex security review on #33,
+# 515de2d), except DefaultResolver.LookupPort.
 GO_NET = ("Dial", "DialTimeout", "DialTCP", "DialUDP", "DialIP", "Dialer", "LookupHost", "LookupIP", "LookupAddr",
-          "LookupCNAME", "LookupMX", "LookupNS", "LookupTXT", "LookupSRV", "LookupPort")
+          "LookupCNAME", "LookupMX", "LookupNS", "LookupTXT", "LookupSRV", "Resolver",
+          "DefaultResolver")
 # crypto/tls and net/smtp clients (fresh-context review, HO-LYD-20261202-4P34); tls.Config alone
 # makes no connection.
 GO_TLS = ("Dial", "DialWithDialer", "Dialer")
@@ -2298,6 +2305,7 @@ GO_SMTP = ("Dial", "SendMail")
 # Protocol-style asyncio reaches the network through the event loop (loop.create_connection(...)).
 OFFLINE_PY_LOOP = ("create_connection", "create_server", "create_datagram_endpoint", "create_unix_connection",
                    "sock_connect", "start_tls")
+OFFLINE_PY_LOOP_GETTERS = ("get_event_loop", "get_running_loop", "new_event_loop")
 
 
 def _offline_python(text):
@@ -2354,13 +2362,29 @@ def _offline_python(text):
         for f in OFFLINE_PY_FORBIDDEN:
             if (name == f or name.startswith(f + ".")) and f not in found:
                 found.append(f)
-    # Only in a file that imports asyncio, so a connection pool's own create_connection passes
-    # (fresh-context review, HO-LYD-20261202-4P34).
+    # Only in a file that imports asyncio (fresh-context review, HO-LYD-20261202-4P34), and only on
+    # a receiver that is an event loop: a loop getter's result, a name or attribute assigned one
+    # anywhere in the file, or one named like a loop (loop, self._loop, event_loop). A pool's own
+    # create_connection passes even when the file uses asyncio for other work (Codex on #33, 515de2d).
     if any(n == "asyncio" or n.startswith("asyncio.") for n in names):
+        def last_name(expr):
+            return expr.id if isinstance(expr, ast.Name) else expr.attr if isinstance(expr, ast.Attribute) else None
+
+        def is_getter(expr):
+            return isinstance(expr, ast.Call) and last_name(expr.func) in OFFLINE_PY_LOOP_GETTERS
+        loops = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None \
+                    and is_getter(node.value):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                loops.update(n for n in map(last_name, targets) if n)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
                     and node.func.attr in OFFLINE_PY_LOOP and f"asyncio loop.{node.func.attr}" not in found:
-                found.append(f"asyncio loop.{node.func.attr}")
+                receiver = node.func.value
+                name = last_name(receiver)
+                if is_getter(receiver) or name in loops or (name and re.search(r"(?i)loop$", name)):
+                    found.append(f"asyncio loop.{node.func.attr}")
     return found
 
 
@@ -3615,7 +3639,8 @@ def _offline_go(text):
                                  ("crypto/tls", GO_TLS, "tls"), ("net/smtp", GO_SMTP, "smtp")):
         for alias in aliases[path]:
             for member in members:
-                if re.search(r"(?<![\w.])" + re.escape(alias) + r"\s*\.\s*" + member + r"\b", code):
+                after = r"(?!\s*\.\s*LookupPort\b)" if member == "DefaultResolver" else ""
+                if re.search(r"(?<![\w.])" + re.escape(alias) + r"\s*\.\s*" + member + r"\b" + after, code):
                     found.append(f"{label}.{member}")
     return found
 

@@ -2210,6 +2210,45 @@ class OfflinePromise(unittest.TestCase):
     def test_go_tls_config_passes(self):
         self.assertEqual(self.clean("src/main.go", 'package main\nimport "crypto/tls"\nvar c = &tls.Config{}\n'), 1)
 
+    def test_global_qualified_and_quoted_dom_loaders_fail(self):
+        # Codex security review on #33, 515de2d.
+        for text in ["self.importScripts('https://cdn.example.com/lib.js');\n",
+                     "globalThis.importScripts('https://cdn.example.com/lib.js');\n",
+                     "new window.Worker('https://cdn.example.com/w.js');\n",
+                     "new self.SharedWorker('https://cdn.example.com/w.js');\n",
+                     "Object.assign(document.createElement('script'), {'src': 'https://cdn.example.com/lib.js'});\n",
+                     'Object.assign(el, {"href": "https://cdn.example.com/a.css"});\n']:
+            with self.subTest(text=text):
+                self.flags("src/app.js", text, "absolute-url cdn.example.com")
+
+    def test_global_qualified_and_quoted_dom_loaders_relative_pass(self):
+        self.assertEqual(self.clean("src/app.js", "self.importScripts('lib.js');\nnew window.Worker('./w.js');\n"
+                                    "Object.assign(el, {'src': 'a.png'});\nworker.importScripts2('https://x.example');\n"), 1)
+
+    def test_python_create_connection_on_other_receiver_passes_with_asyncio(self):
+        # Codex on #33, 515de2d: importing asyncio for unrelated work doesn't make a pool a loop.
+        self.assertEqual(self.clean("src/a.py", "import asyncio\nasync def m(pool):\n    await asyncio.sleep(0)\n"
+                                    "    return pool.create_connection('db')\n"), 1)
+
+    def test_python_event_loop_receivers_fail(self):
+        for body in ("asyncio.get_running_loop().create_connection(P, 'h', 80)",
+                     "self.loop.create_connection(P, 'h', 80)",
+                     "ev.create_server(P, 'h', 80)"):
+            with self.subTest(body=body):
+                self.flags("src/a.py", "import asyncio as aio\nev = aio.new_event_loop()\nasync def m(self):\n"
+                           f"    await {body.replace('asyncio.', 'aio.')}\n", "asyncio loop.")
+
+    def test_go_lookup_port_passes(self):
+        # Codex on #33, 515de2d: a numeric port is parsed without a resolver.
+        self.assertEqual(self.clean("src/main.go", 'package main\nimport "net"\nfunc f() { net.LookupPort("tcp", "443") }\n'), 1)
+
+    def test_go_resolver_lookups_fail(self):
+        # Codex security review on #33, 515de2d.
+        for call, needle in (('net.DefaultResolver.LookupHost(ctx, "example.com")', "net.DefaultResolver"),
+                             ('(&net.Resolver{}).LookupIP(ctx, "ip", "example.com")', "net.Resolver")):
+            with self.subTest(call=call):
+                self.flags("src/main.go", f'package main\nimport "net"\nfunc f() {{ {call} }}\n', needle)
+
 
 if __name__ == "__main__":
     unittest.main()
