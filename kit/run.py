@@ -2595,6 +2595,7 @@ JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "a
 
 HTML_TAG = re.compile(r"<[A-Za-z][^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
 HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
+VUE_DIRECTIVE = re.compile(r"(?i)[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*")
 HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*)))?")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 VUE_PARTS = re.compile(r"\{\{|<[A-Za-z/!?](?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
@@ -2911,8 +2912,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                     # v-bind:[x], @[x], #[x]; Codex security review on #33, 2367ade).
                     bodies += [_html_unescape(arg) for arg in
                                re.findall(r"(?<![\w-])(?:v-[\w-]+:|[:@#])\[([^\]]*)\]", rest)]
-                    bodies += [tuple(_html_unescape(v) for v in found) for found in
-                               re.findall(r"(?is)(?<![\w-])(?:[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>=`][^\t\n\f\r >]*))", rest)]
+                    # Only a tag's attributes are directives: the same words in a text node or in
+                    # another attribute's value are displayed, not run (Codex on #33, 377f423).
+                    bodies += [tuple(_html_unescape(v or "") for v in attr.groups()[1:])
+                               for tag in HTML_TAG.finditer(rest)
+                               for attr in HTML_ATTR.finditer(tag.group(1))
+                               if VUE_DIRECTIVE.fullmatch(attr.group(1)) and attr.group(0) != attr.group(1)]
             return bodies
 
         bodies = read(None)

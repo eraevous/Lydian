@@ -1251,6 +1251,26 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/a.ts", source + "\n"), 1)
         (self.repo / "src/a.ts").unlink()
 
+    def test_vue_directives_only_from_attributes(self):
+        # Codex on #33 (377f423): directive text in a text node or inside another attribute's
+        # value is displayed, not run; only an attribute of a tag is a directive.
+        for source in ["<template><p>Example: v-if=\"fetch(url)\"</p></template>",
+                       "<template><p title='v-if=\"fetch(u)\"'>x</p></template>",
+                       "<template><code>:href=fetch(u)</code></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
+        # Must-flag: real directives, quoted, unquoted, after another attribute with no space, and
+        # on a tag split over lines.
+        for source in ["<template><p v-if=\"fetch(u)\">x</p></template>",
+                       "<template><p v-show=fetch(u)>x</p></template>",
+                       "<template><p a=\"1\"v-if=\"fetch(u)\">x</p></template>",
+                       "<template><p\n  class=\"a\"\n  :title='fetch(u)'>x</p></template>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        (self.repo / "src/c.vue").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
