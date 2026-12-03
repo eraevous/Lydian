@@ -1698,6 +1698,36 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "function a\u0301() {} /fetch(u)/.test(s);\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_global_this_fetch_with_balanced_heritage(self):
+        # Codex on #33 (37d1afb): braces inside the superclass expression still leave a class
+        # head, so the outer class's computed key runs in the enclosing scope.
+        for source in ["<script>class C extends (class {}) { [this.fetch('/api/leak')]() {} }</script>",
+                       "<script>class C extends mix({a: 1}).B { [this.fetch(u)]() {} }</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        # Clean decoy: the same class's method body keeps the instance this.
+        (self.repo / "src/i.html").unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/i.html", "<script>class C extends (class {}) { m() { this.fetch(u); } }</script>\n"), 1)
+        (self.repo / "src/i.html").unlink()
+
+    def test_network_names_end_at_identifier_characters(self):
+        # Codex on #33 (37d1afb): a combining mark or a joiner continues an identifier, so
+        # "a\u0301fetch" and "x\u200dWebSocket" are other names (clean decoys).
+        for source in ["const a\u0301fetch = () => 42; a\u0301fetch();",
+                       "const x\u200dfetch = 1; x\u200dfetch;",
+                       "const x\u200dWebSocket = 1; new x\u200dWebSocket();",
+                       "<script>const a\u0301this = api; a\u0301this.fetch(u);</script>"]:
+            name = "src/i.html" if source.startswith("<") else "src/a.js"
+            with self.subTest(source=source):
+                (self.repo / name).unlink(missing_ok=True)
+                self.assertEqual(self.clean(name, source + "\n"), 1)
+                (self.repo / name).unlink()
+        # Must-flag: whitespace, even a no-break space, still ends a name.
+        (self.repo / "src/a.js").unlink(missing_ok=True)
+        self.flags("src/a.js", "x =\u00a0fetch('/api/leak');\n", "fetch")
+        (self.repo / "src/a.js").unlink()
+
     def test_unicode_names_in_function_heads_and_jsx(self):
         # Codex on #33 (69599ca): "function é() {}" is a function expression whose body ends an
         # expression, so "/" divides; JSX elements may have Unicode names too (<Été>).

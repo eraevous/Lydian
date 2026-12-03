@@ -888,7 +888,7 @@ def _matching_open(text, close, floor=0):
     return -1
 
 
-GLOBAL_THIS_FETCH = re.compile(r"(?<![\w$.])this\s*(?:\?\.|\.)\s*fetch(?![\w$])|[{}]")
+GLOBAL_THIS_FETCH = re.compile(r"(?<![" + JS_ID + r".])this\s*(?:\?\.|\.)\s*fetch(?![" + JS_ID + r"])|[{}]")
 
 
 class _ClassBody:
@@ -940,7 +940,10 @@ def _global_this_fetch(text):
             before = code[max(0, m.start() - 2048):m.start()].rstrip()
             kind = "block"
             if not before.endswith("=>"):
-                if re.search(r"(?<![" + JS_ID + r".])class(?![" + JS_ID + r"])[^;{}]*$", before[-1024:]):
+                # A heritage may hold braces (class extends (class {}) {}): it is balanced back to
+                # the class head (Codex on #33, 37d1afb).
+                if re.search(r"(?<![" + JS_ID + r".])class(?![" + JS_ID + r"])[^;{}]*$", before[-1024:]) or \
+                        (_heritage_chain(before) and _class_heritage(before)[0]):
                     kind = "class"
                 elif before.endswith(")"):
                     k = _matching_open(before, len(before) - 1, max(0, len(before) - 1024))
@@ -2495,7 +2498,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # So are global.fetch (Node's alias of globalThis) and chained receivers (window.self.fetch,
     # top.fetch; Codex on #33, a098f20).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
-    for m in re.finditer(r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+    for m in re.finditer(r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
         if same_origin and m.group(2):
             literals = literals if literals is not None else _literal_values(text)
             values = literals.get(int(m.group(2), 16), set())
@@ -2518,7 +2521,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # (fetch as any)(u), const f = window.fetch (Codex security review on #33, 2367ade). Only a
     # same-origin call approved above passes.
     if any(r.start() not in approved for r in re.finditer(
-            r"(?<![\w$.])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch(?![\w$])", code)):
+            r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch(?![" + JS_ID + r"])", code)):
         found.append("fetch")
     # An escaped identifier (f\u0065tch) names whatever it spells: fail closed rather than decode
     # (Codex security review on #33, 2367ade). Strings, comments and regexes are already gone.
@@ -2529,7 +2532,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
     if re.search(r"\(\s*(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*\)\s*(?:\?\.\s*)?\(", code):
         found.append("fetch")
     for api in OFFLINE_JS_APIS:
-        if re.search(r"(?<![\w$])" + api + r"(?![\w$])", code):
+        if re.search(r"(?<![" + JS_ID + r"])" + api + r"(?![" + JS_ID + r"])", code):
             found.append(api)
     # A classic script reads "<!--" and "-->" as line comments, a module doesn't: the classic
     # reading is added when the text holds either, so neither can hide a call (Codex on #33,
