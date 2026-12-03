@@ -471,6 +471,14 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/c.svelte").unlink(missing_ok=True)
                 self.flags("src/c.svelte", source + "\n", "fetch")
         (self.repo / "src/c.svelte").unlink()
+        # Codex on #33 (9fb9707): in Vue only {{ }} runs; a single brace is text.
+        for source in ["<template><p>{fetch(url)}</p></template>", '<template><p title="{fetch(url)}">x</p></template>']:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
+        (self.repo / "src/c.vue").unlink()
+        self.flags("src/c.vue", "<template><p>{{ a }} and {{ fetch(url) }}</p></template>\n", "fetch")
+        (self.repo / "src/c.vue").unlink()
         # Braces in plain HTML or SVG are text, as are HTML comments in a component.
         for rel, source in [("src/i.html", "<pre>{fetch(url)}</pre><p title='{fetch(u)}'>x</p>"),
                             ("src/i.svg", "<svg><text>{fetch(url)}</text></svg>"),
@@ -480,6 +488,18 @@ class OfflinePromise(unittest.TestCase):
                 for stale in ("src/i.html", "src/i.svg", "src/c.svelte", "src/c.vue"):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.assertEqual(self.clean(rel, source + "\n"), 1)
+
+    def test_url_schemes_any_case(self):
+        # Codex on #33 (9fb9707): a URL scheme is case-insensitive.
+        for rel, source in [("src/app.js", "import 'HTTPS://cdn.example.com/x.js';"),
+                            ("src/app.js", "const m = await import('Https://cdn.example.com/m.js');"),
+                            ("src/i.html", '<img srcset="HTTPS://cdn.example.com/x.png 1x">'),
+                            ("src/i.html", '<img src="hTtP://cdn.example.com/x.png">'),
+                            ("src/s.css", "a{background:url(HTTPS://cdn.example.com/x.png)}")]:
+            with self.subTest(source=source):
+                for stale in ("src/app.js", "src/i.html", "src/s.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "absolute-url cdn.example.com")
 
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string

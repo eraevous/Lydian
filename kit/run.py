@@ -1833,7 +1833,8 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 # Two or more separators: a URL parser reads ///host as //host (Codex security review on #33).
 # A special scheme takes any number of separators (http:/host and http:host resolve to
 # http://host against another scheme's base; Codex security review on #33, bc44b3c).
-URL_HOST = r"(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
+# The scheme in any case (HTTPS://; Codex on #33, 9fb9707).
+URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 # srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
@@ -2200,18 +2201,21 @@ def _offline_web(text, same_origin, markup, framework=None):
         if framework in ("svelte", "vue"):
             rest = re.sub(r"(?is)<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\1\s*>|$)|<!--.*?(?:-->|$)",
                           lambda m: " " * len(m.group(0)), text)
-            i = rest.find("{")
+            # Vue runs only {{ ... }}; a single brace there is text (Codex on #33, 9fb9707).
+            brace = "{{" if framework == "vue" else "{"
+            i = rest.find(brace)
             while i >= 0:
                 # A Svelte block tag is not JS: {/if} is skipped whole (its "/" would open a regex
                 # that hides what follows), and {#if x}, {:else if x}, {@html x} lose the tag word.
-                close = re.compile(r"\{\s*/[\w-]*\s*\}").match(rest, i)
+                close = framework == "svelte" and re.compile(r"\{\s*/[\w-]*\s*\}").match(rest, i)
                 if close:
-                    i = rest.find("{", close.end())
+                    i = rest.find(brace, close.end())
                     continue
-                start = re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(rest, i).end()
+                start = (i + 2 if framework == "vue"
+                         else re.compile(r"\{\s*(?:[#:@/][\w-]*)?").match(rest, i).end())
                 end = _scan_code(rest, start, False, True)[1]
                 bodies.append(rest[start:max(start, end - 1)])
-                i = rest.find("{", max(end, i + 1))
+                i = rest.find(brace, max(end, i + 1))
             if framework == "vue":
                 bodies += [tuple(_html_unescape(v) for v in found) for found in
                            re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", rest)]
