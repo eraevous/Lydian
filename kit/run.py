@@ -957,7 +957,7 @@ def _regex_can_start(code, window=False):
 JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
 
 
-def _scan_code(text, i, python, nested):
+def _scan_code(text, i, python, nested, html=False):
     """Scan from i, keeping code and dropping comments and string contents. Code inside a JS
     template's ${...} or a Python f-string's {...} runs, so it is scanned as code (Codex on #29).
     With nested set, stop at the "}" that closes the interpolation. Returns (code, next index)."""
@@ -1001,7 +1001,7 @@ def _scan_code(text, i, python, nested):
             if c == "}":
                 return "".join(out), i + 1
             if c == "{":
-                code, i = _scan_code(text, i + 1, python, True)
+                code, i = _scan_code(text, i + 1, python, True, html)
                 out.append(" " + code + " ")
                 continue
             i += 1
@@ -1026,8 +1026,11 @@ def _scan_code(text, i, python, nested):
             i = text.find("\n", i)
             i = n if i < 0 else i
             continue
-        if not python and text.startswith("//", i):
+        if not python and (text.startswith("//", i) or (html and text.startswith(("<!--", "-->"), i))):
             # Any JS line terminator ends it: \n, \r, U+2028, U+2029 (Codex on #33, b5ca078).
+            # With html, a classic script's HTML-like comments are line comments too: "<!--",
+            # and "-->" (strictly only at a line's start; anywhere here, as this reading is only
+            # ever added to the plain one; Codex on #33, 861830e).
             end = JS_LINE_END.search(text, i)
             i = end.start() if end else n
             continue
@@ -1085,12 +1088,12 @@ def _scan_code(text, i, python, nested):
                 elif text[j] == "\\":
                     j += 2
                 elif interpolated and not python and text.startswith("${", j):
-                    code, j = _scan_code(text, j + 2, python, True)
+                    code, j = _scan_code(text, j + 2, python, True, html)
                     out.append(" " + code + " ")
                 elif interpolated and python and text.startswith("{{", j):
                     j += 2
                 elif interpolated and python and text[j] == "{":
-                    code, j = _scan_code(text, j + 1, python, True)
+                    code, j = _scan_code(text, j + 1, python, True, html)
                     out.append(" " + code + " ")
                 else:
                     j += 1
@@ -1113,12 +1116,12 @@ def _scan_code(text, i, python, nested):
     return "".join(out), i
 
 
-def code_only(text, python):
+def code_only(text, python, html=False):
     """The text with comments removed and string literals emptied (interpolated code kept), by a
     small scanner: a regex can't tell a string holding "/*" from a comment (Codex on #29), so
     neither comments nor strings can hide or forge an assertion or a focus marker. Not a full lexer:
     a JS regex literal holding a quote can still confuse it."""
-    return _scan_code(text, 0, python, False)[0]
+    return _scan_code(text, 0, python, False, html)[0]
 
 
 def tampering_counts(path, text):
@@ -2224,8 +2227,8 @@ def _replaces_value(code, i):
     return True
 
 
-def _offline_script(text, same_origin):
-    code = code_only(text, False)
+def _offline_script(text, same_origin, html=False):
+    code = code_only(text, False, html)
     found = []
     literals = None
     approved = set()
@@ -2267,6 +2270,11 @@ def _offline_script(text, same_origin):
     for api in OFFLINE_JS_APIS:
         if re.search(r"(?<![\w$])" + api + r"(?![\w$])", code):
             found.append(api)
+    # A classic script reads "<!--" and "-->" as line comments, a module doesn't: the classic
+    # reading is added when the text holds either, so neither can hide a call (Codex on #33,
+    # 861830e).
+    if not html and ("<!--" in text or "-->" in text):
+        found += _offline_script(text, same_origin, True)
     return list(dict.fromkeys(found))
 
 

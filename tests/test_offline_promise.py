@@ -1108,6 +1108,26 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/i.html", "<script><!-- </script> fetch(u) -->\n"), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_html_like_js_comments(self):
+        # Codex on #33 (861830e): in a classic script "<!--" (and "-->" starting a line) begins a
+        # line comment, so backticks in two of them can't make a template of the call between.
+        for rel, source in [("src/i.html", "<script><!-- `\nfetch('/api/leak');\n// `</script>"),
+                            ("src/a.js", "<!-- `\nfetch(u);\n--> `"),
+                            ("src/a.js", "x = 1; <!-- '\nfetch(u);\n// '")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/a.js"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # In module code "<!--" is no comment (a <!--b is a < !--b): that reading is kept too, so
+        # a call after it on the same line is still read.
+        for stale in ("src/i.html", "src/a.js"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.flags("src/a.js", "if (a <!--b) fetch(u);\n", "fetch")
+        # Clean decoy: a real template literal holding "<!--" stays a string.
+        (self.repo / "src/a.js").unlink()
+        self.assertEqual(self.clean("src/a.js", "const s = `<!-- fetch(u) -->`;\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
