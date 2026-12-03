@@ -19,6 +19,7 @@ import json
 import os
 import posixpath
 import re
+import urllib.parse
 from pathlib import Path
 import subprocess
 import sys
@@ -2449,6 +2450,21 @@ def _vue_pre_spans(rest):
     return spans
 
 
+URL_STRIP = "".join(map(chr, range(33)))
+
+
+def _javascript_url(value):
+    """The payloads of an attribute value that is a javascript: URL, which runs when followed or
+    loaded (<a href>, <form action>, <iframe src>; Codex on #33, 684fdff), or (): decoded once,
+    tabs and line breaks dropped, leading and trailing spaces and controls stripped, the scheme
+    in any case, as the URL parser reads it. The payload is read both as written and
+    percent-decoded, as the browser runs it. Any attribute counts, which errs toward reading."""
+    url = re.sub(r"[\t\n\r]", "", _html_unescape(value)).strip(URL_STRIP)
+    if not re.match(r"(?i)javascript:", url):
+        return ()
+    return (url[11:], urllib.parse.unquote(url[11:]))
+
+
 def _blank_spans(text, spans):
     out, last = [], 0
     for start, end in spans:
@@ -2516,6 +2532,13 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             # value is skipped with that tag (<div title="<script>...">; Codex on #33, 59fd21c).
             scripts = [SCRIPT_ELEMENT.match(m.group(2)) for m in _markup_parts(live, textarea, expr)
                        if m.group(2) and m.group(3).lower() == "script"]
+            if framework:
+                # javascript: URLs, read broadly as the framework handlers are (a ">" inside {...}
+                # would cut a tag short), and before v-pre blanking: a v-pre element's attributes
+                # are static, so its href still runs.
+                bodies += [found for value in re.findall(
+                    r"(?is)=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", live)
+                    for found in [_javascript_url(next((v for v in value if v), ""))] if found]
             if framework == "vue":
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
                 # elements were taken above, so a v-pre span can't hide one.
@@ -2550,6 +2573,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                     for attr in HTML_ATTR.finditer(tag.group(1)):
                         if HANDLER_NAME.match(attr.group(1)):
                             bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
+                        elif (payload := _javascript_url(next((v for v in attr.groups()[1:] if v), ""))):
+                            bodies.append(payload)
             # Template expressions run when the component renders, not only in handlers (Codex on #33,
             # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
             # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments

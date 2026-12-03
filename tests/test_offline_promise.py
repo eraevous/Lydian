@@ -668,6 +668,32 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
 
+    def test_javascript_urls_in_attributes(self):
+        # Codex on #33 (684fdff): a javascript: URL runs its payload when followed. The URL is read
+        # as the browser reads it: references decoded, tabs and line breaks dropped, leading
+        # spaces and controls stripped, any case, and the payload percent-decoded.
+        for rel, source in [("src/i.html", "<a href=\"javascript:fetch('/api/leak')\">Send</a>"),
+                            ("src/i.html", '<a href=" JaVaScRiPt:fetch(u)">x</a>'),
+                            ("src/i.html", '<a href="java&#9;script:fetch(u)">x</a>'),
+                            ("src/i.html", '<a href="&#106;avascript:fetch(u)">x</a>'),
+                            ("src/i.html", '<a href="javascript:fetch%28u%29">x</a>'),
+                            ("src/i.html", "<form action='javascript:fetch(u)'></form>"),
+                            ("src/i.html", "<iframe src=javascript:fetch(u)></iframe>"),
+                            ("src/c.vue", '<template><a v-pre href="javascript:fetch(u)">x</a></template>'),
+                            ("src/c.svelte", '<a title={a > b} href="javascript:fetch(u)">x</a>')]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+        # Clean decoys: a harmless javascript: URL, a path that only contains "javascript:", and
+        # the words in a text node.
+        for source in ['<a href="javascript:void(0)">x</a>', '<a href="/javascript:fetch(u)">x</a>',
+                       "<p>javascript:fetch(u)</p>"]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.vue", "src/c.svelte"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
