@@ -2644,7 +2644,10 @@ JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "a
 
 HTML_TAG = re.compile(r"<[A-Za-z][^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
 HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
-VUE_DIRECTIVE = re.compile(r"(?i)[:#][\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*")
+# Any attribute named ":x", "#x" or "v-x" is a directive whose value Vue binds or runs, whatever
+# its argument and modifiers spell: a dynamic argument is an expression (:[key+suffix]; Codex on
+# #33, 9fb766b).
+VUE_DIRECTIVE = re.compile(r"(?is)[:#].+|v-[\w-].*")
 HTML_ATTR = re.compile(r"([^\t\n\f\r \"'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:\"([^\"]*)\"|'([^']*)'|([^\t\n\f\r \"'>][^\t\n\f\r >]*)))?")
 FRAMEWORK_HANDLER = re.compile(r"(?i)(?:on:?[\w|]+|@[\w.:-]+|v-on:[\w.:-]+)$")
 HANDLER_NAME = re.compile(r"(?i)(?:on[a-z]+|@[\w.:-]+|v-on:[\w.:-]+)$")

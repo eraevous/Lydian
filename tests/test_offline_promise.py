@@ -1547,6 +1547,20 @@ class OfflinePromise(unittest.TestCase):
         self.flags("src/a.js", "outer: for (;;) { break /* x */ outer\n/'/.test(s); } fetch(u); /'/;\n", "fetch")
         (self.repo / "src/a.js").unlink()
 
+    def test_vue_directive_values_with_complex_dynamic_names(self):
+        # Codex on #33 (9fb766b): a directive whose dynamic argument is an expression
+        # (:[key+suffix], v-bind:[a.b], #[x||y]) still has its value bound and run.
+        for source in ['<template><div :[key+suffix]="fetch(url)"></div></template>',
+                       "<template><div v-bind:[a.b]='fetch(u)'></div></template>",
+                       '<template><Comp #[x||y]="{ v = fetch(u) }">a</Comp></template>']:
+            with self.subTest(source=source):
+                (self.repo / "src/c.vue").unlink(missing_ok=True)
+                self.flags("src/c.vue", source + "\n", "fetch")
+        # Clean decoy: such a directive with an inert value.
+        (self.repo / "src/c.vue").unlink()
+        self.assertEqual(self.clean("src/c.vue", '<template><div :[key+suffix]="value"></div></template>\n'), 1)
+        (self.repo / "src/c.vue").unlink()
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
