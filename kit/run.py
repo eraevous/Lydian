@@ -2192,6 +2192,20 @@ def _offline_web(text, same_origin, markup):
         # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
         bodies += [tuple(_html_unescape(v) for v in found) for found in
                    re.findall(r"(?is)(?:\bon[a-z]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>=`][^\s>]*))", text)]
+        # Template expressions run when the component renders, not only in handlers (Codex on #33,
+        # a99e25f): every {...} outside <script> and <style> (Svelte {#await fetch(u)}, {x}, and
+        # Vue {{ x }}), read to its matching "}" by the JS scanner, and Vue's bound and directive
+        # attributes (:src="...", v-if="...", v-bind:title="..."). A "{" left unclosed takes the
+        # rest of the text, and the next search starts after it, so this stays linear.
+        rest = re.sub(r"(?is)<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\1\s*>|$)",
+                      lambda m: " " * len(m.group(0)), text)
+        i = rest.find("{")
+        while i >= 0:
+            end = _scan_code(rest, i + 1, False, True)[1]
+            bodies.append(rest[i + 1:max(i + 1, end - 1)])
+            i = rest.find("{", max(end, i + 1))
+        bodies += [tuple(_html_unescape(v) for v in found) for found in
+                   re.findall(r"(?is)(?<![\w-])(?::[\w.\[\]-]+|v-[\w-]+(?::[\w.\[\]-]+)?(?:\.[\w-]+)*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", text)]
         found = [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
                  for api in _offline_script(part, same_origin)]
     else:

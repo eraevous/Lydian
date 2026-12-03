@@ -444,6 +444,25 @@ class OfflinePromise(unittest.TestCase):
         self.config["allow"] = []
         self.flags("src/i.html", "<img src=https://cdn.\talt=x>\n", "absolute-url cdn.")
 
+    def test_template_expressions_outside_handlers(self):
+        # Codex on #33 (a99e25f): Svelte and Vue template expressions run when the component
+        # renders, so they're read as code too.
+        for rel, source, what in [("src/c.svelte", "{#await fetch('https://evil.example/x')}<p>Loading</p>{/await}", "fetch"),
+                                  ("src/c.svelte", "<p>{new WebSocket(u)}</p>", "WebSocket"),
+                                  ("src/c.vue", "<template><p>{{ fetch(url) }}</p></template>", "fetch"),
+                                  ("src/c.vue", '<template><img :src="fetch(url)"></template>', "fetch"),
+                                  ("src/c.vue", "<template><div v-if='fetch(url)'></div></template>", "fetch"),
+                                  ("src/c.vue", '<template><div v-bind:title="new EventSource(u)"></div></template>', "EventSource")]:
+            with self.subTest(source=source):
+                for stale in ("src/c.svelte", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", what)
+        for stale in ("src/c.svelte", "src/c.vue"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/c.svelte", "<script>let n = 1;</script>{#if n}<p>{n} items, fetching none</p>{/if}<style>p{color:red}</style>\n"), 1)
+        (self.repo / "src/c.svelte").unlink()
+        self.assertEqual(self.clean("src/c.vue", '<template><p :title="label">{{ count }} fetched</p></template>\n'), 1)
+
     def test_import_patterns_do_not_backtrack(self):
         # CodeQL on #33 (b5ca078): comment and whitespace runs between import/from and a string
         # must scan in linear time.
