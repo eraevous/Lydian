@@ -2681,8 +2681,10 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
                 if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
                     bodies.append(script.group(2))
             # Brace-delimited handlers (Svelte on:click={...} and onclick={...}) are read to their
-            # matching "}" (Codex on #33, 781ce81).
-            for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live):
+            # matching "}" (Codex on #33, 781ce81), in Svelte and Vue only: in plain HTML the same
+            # text in a script string or a text node is inert, and a real onclick={...} there is an
+            # unquoted attribute value, read with each tag's attributes below (Codex on #33, d7b0ea7).
+            for m in re.finditer(r"(?i)(?:\bon:?[\w|]+|(?<![\w-])@[\w.:-]+|\bv-on:[\w.:-]+)\s*=\s*\{", live if framework else ""):
                 # Balanced with the JS scanner itself, so a "}" in a comment, string or regex literal
                 # doesn't close it (on:click={() => /}/.test(v) && fetch(u)}; Codex on #33, 6de6e66).
                 end = _scan_code(live, m.end(), False, True)[1]

@@ -847,6 +847,25 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_brace_handlers_only_in_framework_files(self):
+        # Codex on #33 (d7b0ea7): in plain HTML, "onclick={...}" inside a script string or a text
+        # node is inert; real handlers there are read from tags' attributes.
+        for source in ['<script>const example = "onclick={fetch(url)}";</script>',
+                       "<p>write onclick={fetch(url)} in Svelte</p>",
+                       '<b title="on:click={fetch(u)}">x</b>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        # Must-flag: a real unquoted handler in HTML, and brace handlers in Svelte and Vue.
+        for rel, source in [("src/i.html", "<b onclick={fetch(u)}>x</b>"),
+                            ("src/c.svelte", "<button on:click={() => fetch(u)}>x</button>"),
+                            ("src/c.svelte", "<button onclick={() => fetch(u)}>x</button>"),
+                            ("src/c.vue", "<template><b @click={fetch(u)}>x</b></template>")]:
+            with self.subTest(source=source):
+                for stale in ("src/i.html", "src/c.svelte", "src/c.vue"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", "fetch")
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
