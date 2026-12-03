@@ -1683,6 +1683,21 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/a.js", "if (a\u0301) /fetch(u)/.test(s);\n"), 1)
         (self.repo / "src/a.js").unlink()
 
+    def test_identifier_continuation_in_heads(self):
+        # Codex on #33 (e7dac17): a function or class name may continue through a combining mark
+        # or a joiner, so "function a\u0301() {}" is a function expression and "/" divides.
+        for source in ["const f = function a\u0301(){} / 2; fetch('/api/leak'); const g = function a\u0301(){} / 2;",
+                       "const f = function x\u200d(){} / 2; fetch(u); const g = function x\u200d(){} / 2;",
+                       "class B\u0301 extends f().C\u0301 {} /'/.test(s); fetch(u); /'/.test(s);"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source + "\n", "fetch")
+        # Clean decoy: a function declaration named with a mark is a statement, so "/" starts a
+        # regex holding the call.
+        (self.repo / "src/a.js").unlink(missing_ok=True)
+        self.assertEqual(self.clean("src/a.js", "function a\u0301() {} /fetch(u)/.test(s);\n"), 1)
+        (self.repo / "src/a.js").unlink()
+
     def test_unicode_names_in_function_heads_and_jsx(self):
         # Codex on #33 (69599ca): "function é() {}" is a function expression whose body ends an
         # expression, so "/" divides; JSX elements may have Unicode names too (<Été>).

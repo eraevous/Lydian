@@ -801,7 +801,7 @@ def _function_expression_head(before, floor=None):
             depth -= 1
             if depth == 0:
                 need(k)
-                head = re.search(r"(?:\basync\s+)?\bfunction\b\s*\*?\s*(?:(?:[^\W\d]|\$)[\w$]*)?\s*$", before[:k])
+                head = re.search(r"(?:\basync\s+)?\bfunction\b\s*\*?\s*(?:(?:[^\W\d]|\$|(?![\x00-\x7f])[" + JS_ID + r"])[" + JS_ID + r"]*)?\s*$", before[:k])
                 if not head:
                     need(len(before[:k].rstrip()) - 40)   # "async function* name" may start earlier
                     return False
@@ -828,6 +828,15 @@ class _Word:
 
     def group(self, n=0):
         return self.text
+
+
+# A JavaScript identifier character: a word character, "$", or any non-ASCII character that is
+# not whitespace or a line terminator. Outside strings, comments and regexes a non-ASCII
+# character can only be part of an identifier (combining marks and joiners included, which
+# Python's \w leaves out; Codex on #33, e7dac17), so this stands in for ID_Continue without
+# building Unicode tables.
+JS_ID = ("\\w$\u0080-\u009f\u00a1-\u167f\u1681-\u1fff\u200b-\u2027\u202a-\u202e"
+         "\u2030-\u205e\u2060-\u2fff\u3001-\ufefe\uff00-\U0010ffff")
 
 
 IDENT_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$")
@@ -931,7 +940,7 @@ def _global_this_fetch(text):
             before = code[max(0, m.start() - 2048):m.start()].rstrip()
             kind = "block"
             if not before.endswith("=>"):
-                if re.search(r"(?<![\w$.])class(?![\w$])[^;{}]*$", before[-1024:]):
+                if re.search(r"(?<![" + JS_ID + r".])class(?![" + JS_ID + r"])[^;{}]*$", before[-1024:]):
                     kind = "class"
                 elif before.endswith(")"):
                     k = _matching_open(before, len(before) - 1, max(0, len(before) - 1024))
@@ -949,8 +958,8 @@ def _global_this_fetch(text):
     return False
 
 
-HERITAGE_MEMBER = re.compile(r"(?:\?\.|\.)\s*#?[\w$]+$")
-HERITAGE_CHAIN = re.compile(r"[)\]](?:\s*(?:\?\.|\.)\s*#?[\w$]+)+$")
+HERITAGE_MEMBER = re.compile(r"(?:\?\.|\.)\s*#?[" + JS_ID + r"]+$")
+HERITAGE_CHAIN = re.compile(r"[)\]](?:\s*(?:\?\.|\.)\s*#?[" + JS_ID + r"]+)+$")
 
 
 def _heritage_chain(before):
@@ -979,7 +988,7 @@ def _class_heritage(before):
             break
         head = head[:member.start()].rstrip()
     # A class head can't reach back past the last ";", "{" or "}" before the heritage group.
-    return re.search(r"(?<![\w$.])(class)(?![\w$])(?:\s+[\w$]+)?\s+extends\b[^;{}]*$", head), max(map(head.rfind, ";{}"))
+    return re.search(r"(?<![" + JS_ID + r".])(class)(?![" + JS_ID + r"])(?:\s+[" + JS_ID + r"]+)?\s+extends\b[^;{}]*$", head), max(map(head.rfind, ";{}"))
 
 
 def _regex_can_start(code, window=False, ts=False):
@@ -993,7 +1002,7 @@ def _regex_can_start(code, window=False, ts=False):
         raise _NeedsMore
     if not stripped:
         return True
-    if stripped.endswith(("++", "--")) and re.search(r"[\w$)\]]\s*(?:\+\+|--)$", stripped):
+    if stripped.endswith(("++", "--")) and re.search(r"[" + JS_ID + r")\]]\s*(?:\+\+|--)$", stripped):
         return False   # postfix x++ / 2 is division (Codex on #29)
     if ts and stripped[-1] == ">" and not stripped.endswith("=>"):
         # The TypeScript reading: a ">" that closes the type argument of "as" or "satisfies"
@@ -1014,7 +1023,7 @@ def _regex_can_start(code, window=False, ts=False):
                 k = -1
                 break
             k -= 1
-        if k >= floor and re.search(r"(?<![\w$.])(?:as|satisfies)\s+[\w$.]+\s*$", stripped[:k]):
+        if k >= floor and re.search(r"(?<![" + JS_ID + r".])(?:as|satisfies)\s+[" + JS_ID + r".]+\s*$", stripped[:k]):
             return False
     if ts and stripped[-1] == "!":
         # The TypeScript reading: "n!" after an operand is a non-null assertion, so "/" divides
@@ -2715,7 +2724,7 @@ def _type_parameters(text, name, generic_extends=True):
         return True
     if name.group(0) != "<const" or i == name.end():
         return False
-    param = re.compile(r"(?:[^\W\d]|\$)[\w$]*").match(text, i)
+    param = re.compile(r"(?:[^\W\d]|\$|(?![\x00-\x7f])[" + JS_ID + r"])[" + JS_ID + r"]*").match(text, i)
     if not param:
         return False
     i = _skip_trivia(text, param.end())
@@ -3320,7 +3329,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             # "<panel extends>" is JSX with a prop named extends, while "<T extends U>(x) =>" is a
             # generic arrow; TypeScript tries the one and falls back to the other. Both are read:
             # the readings below take extends as a prop (Codex security review on #33, 5d8f9ee).
-            if re.search(r"<\s*(?:[^\W\d]|\$)[\w$]*\s+extends\b", text):
+            if re.search(r"<\s*(?:[^\W\d]|\$|(?![\x00-\x7f])[" + JS_ID + r"])[" + JS_ID + r"]*\s+extends\b", text):
                 views += [_jsx_view(text, generic_extends=False), _jsx_view(text, lexical=True, generic_extends=False)]
             if _slash_before_element(text):
                 views += [_jsx_view(text, slash=True), _jsx_view(text, lexical=True, slash=True)]
