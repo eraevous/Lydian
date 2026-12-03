@@ -800,9 +800,14 @@ def _function_expression_head(before):
     return False
 
 
-def _regex_can_start(code):
+class _NeedsMore(Exception):
+    """A bracket match ran past (or too close to) the start of the window: retry on all of it."""
+
+
+def _regex_can_start(code, window=False):
     """True when a "/" after `code` begins a JS regex literal rather than a division: after an
-    operator, an opening bracket, a comma or semicolon, a keyword, or at the start."""
+    operator, an opening bracket, a comma or semicolon, a keyword, or at the start. With window,
+    `code` is only the end of the scanned code; a match that needs more raises _NeedsMore."""
     stripped = code.rstrip()
     if not stripped:
         return True
@@ -820,6 +825,8 @@ def _regex_can_start(code):
             elif stripped[k] == "{":
                 depth -= 1
                 if depth == 0:
+                    if window and k < 256:
+                        raise _NeedsMore
                     before = stripped[:k].rstrip()
                     if before.endswith(")") and _function_expression_head(before):
                         return False   # function () {} / 2: the body ends an expression, so "/" divides (Codex on #29)
@@ -841,6 +848,8 @@ def _regex_can_start(code):
                         return True
                     word = re.search(r"[A-Za-z_$][\w$]*$", before)
                     return bool(word) and word.group(0) in ("else", "try", "finally", "do")
+        if window:
+            raise _NeedsMore
         return True
     if stripped[-1] == ")":
         # After the condition of if/while/for/with, a "/" starts the body, so it's a regex
@@ -853,8 +862,12 @@ def _regex_can_start(code):
             elif stripped[k] == "(":
                 depth -= 1
                 if depth == 0:
+                    if window and k < 256:
+                        raise _NeedsMore
                     before = re.search(r"[A-Za-z_$][\w$]*$", stripped[:k].rstrip())
                     return bool(before) and before.group(0) in ("if", "while", "for", "with")
+        if window:
+            raise _NeedsMore
         return False
     word = re.search(r"(\.\s*)?([A-Za-z_$][\w$]*)$", stripped)
     # After a dot the word is a property name (obj.return / 2), not a keyword (Codex on #29).
@@ -869,6 +882,23 @@ def _scan_code(text, i, python, nested):
     template's ${...} or a Python f-string's {...} runs, so it is scanned as code (Codex on #29).
     With nested set, stop at the "}" that closes the interpolation. Returns (code, next index)."""
     out, n, depth, brackets, spec = [], len(text), 0, 0, False
+    # The code scanned so far, kept up to date piece by piece rather than rebuilt at every "/"
+    # (which made a file with many slashes quadratic).
+    seen = {"text": "", "pieces": 0}
+    def scanned():
+        if seen["pieces"] > len(out):
+            seen["text"], seen["pieces"] = "", 0
+        seen["text"] += "".join(out[seen["pieces"]:])
+        seen["pieces"] = len(out)
+        return seen["text"]
+    def regex_can_start():
+        code = scanned()
+        if len(code) <= 2048:
+            return _regex_can_start(code)
+        try:
+            return _regex_can_start(code[-2048:], window=True)
+        except _NeedsMore:
+            return _regex_can_start(code)
     while i < n:
         c = text[i]
         if nested and python and spec:
@@ -913,7 +943,7 @@ def _scan_code(text, i, python, nested):
             i = n if end < 0 else end + 2
             out.append(" ")
             continue
-        if not python and c == "/" and _regex_can_start("".join(out)):
+        if not python and c == "/" and regex_can_start():
             # A regex literal: skip it whole, so a quote inside (/can't/) isn't read as a string
             # that swallows the code after it (Codex security review on #29).
             j, in_class = i + 1, False
@@ -973,6 +1003,7 @@ def _scan_code(text, i, python, nested):
                     j += 1
             if broken:
                 del out[mark:]
+                seen["text"], seen["pieces"] = "", 0   # rebuilt on next use
                 out.append(c)
                 i += 1
                 continue
@@ -2124,58 +2155,89 @@ JSX_START = re.compile(r"(?:^|(?<=[(,=:\[!&|?{};>])|(?<=\breturn))\s*<(?=[A-Za-z
 def _jsx_view(text):
     """The text with JSX text nodes blanked (newlines kept) and everything else as it was: tags,
     attribute values and {...} expressions stay, so the JS scanner reads them as code and strings.
-    Iterative, so deep nesting can't exhaust the stack."""
-    chars, n, i = list(text), len(text), 0
-    for start in JSX_START.finditer(text):
-        j = text.index("<", start.start())
-        if j < i:
-            continue          # inside an element already read
-        depth, mode = 0, "tag"
-        while j < n:
-            if mode == "tag":
-                if text.startswith("<>", j):
-                    j, depth, mode = j + 2, depth + 1, "children"
-                    continue
-                name = re.compile(r"<[A-Za-z_$][\w.$:-]*").match(text, j)
-                # <T,> and <T extends U> open TypeScript type parameters (a generic arrow), not
-                # an element: reading them as one would blank the code after them.
-                if not name or (not depth and re.compile(r"\s*(?:,|extends\b)").match(text, name.end())):
-                    break
-                j, mode = name.end(), "attrs"
-            elif mode == "attrs":
-                c = text[j]
-                if text.startswith("/>", j):
-                    j += 2
-                    if not depth:
+    Each {...} container is a region of its own, searched for JSX in turn, so text nested in one
+    ({ok && <p>Don't ... it's</p>}) is blanked too (Codex on #33, 2367ade). A queue of regions,
+    not recursion, so deep nesting can't exhaust the stack."""
+    chars, n = list(text), len(text)
+    regions = [(0, n)]
+    # Each region is read again for JSX, so the total read grows with nesting depth: past a budget
+    # far above any real component, the file fails closed rather than slowing the run down.
+    budget = 20 * n + 100_000
+    while regions:
+        lo, hi = regions.pop()
+        budget -= hi - lo
+        if budget < 0:
+            raise ValueError("JSX nested too deeply to read")
+        i = lo
+        for start in JSX_START.finditer(text, lo, hi):
+            j = text.index("<", start.start())
+            if j < i:
+                continue          # inside an element already read
+            depth, mode = 0, "tag"
+            while j < n:
+                if mode == "tag":
+                    if text.startswith("<>", j):
+                        j, depth, mode = j + 2, depth + 1, "children"
+                        continue
+                    name = re.compile(r"<[A-Za-z_$][\w.$:-]*").match(text, j)
+                    if not name or (not depth and _type_parameters(text, name)):
                         break
-                    mode = "children"
-                elif c == ">":
-                    j, depth, mode = j + 1, depth + 1, "children"
-                elif c == "{":
-                    j = _scan_code(text, j + 1, False, True)[1]
-                elif c in "\"'":
-                    end = text.find(c, j + 1)
-                    j = n if end < 0 else end + 1
+                    j, mode = name.end(), "attrs"
+                elif mode == "attrs":
+                    c = text[j]
+                    if text.startswith("/>", j):
+                        chars[j] = " "    # not a JS slash: it could open a regex that hides code
+                        j += 2
+                        if not depth:
+                            break
+                        mode = "children"
+                    elif c == ">":
+                        j, depth, mode = j + 1, depth + 1, "children"
+                    elif c == "{":
+                        end = _scan_code(text, j + 1, False, True)[1]
+                        regions.append((j + 1, max(j + 1, end - 1)))
+                        j = end
+                    elif c in "\"'":
+                        end = text.find(c, j + 1)
+                        j = n if end < 0 else end + 1
+                    else:
+                        j += 1
                 else:
-                    j += 1
-            else:
-                c = text[j]
-                if c == "{":
-                    j = _scan_code(text, j + 1, False, True)[1]
-                elif text.startswith("</", j):
-                    end = text.find(">", j)
-                    j = n if end < 0 else end + 1
-                    depth -= 1
-                    if not depth:
-                        break
-                elif c == "<" and re.match(r"<[A-Za-z_$>]", text[j:j + 2]):
-                    mode = "tag"
-                else:
-                    if c != "\n":
-                        chars[j] = " "
-                    j += 1
-        i = j
+                    c = text[j]
+                    if c == "{":
+                        end = _scan_code(text, j + 1, False, True)[1]
+                        regions.append((j + 1, max(j + 1, end - 1)))
+                        j = end
+                    elif text.startswith("</", j):
+                        # A closing tag isn't code: blanked, so its "/" can't open a regex that runs
+                        # on over the next expression (</a> ... {fetch(x)}</li>).
+                        end = text.find(">", j)
+                        stop = n if end < 0 else end + 1
+                        for k in range(j, stop):
+                            if chars[k] != "\n":
+                                chars[k] = " "
+                        j = stop
+                        depth -= 1
+                        if not depth:
+                            break
+                    elif c == "<" and re.match(r"<[A-Za-z_$>]", text[j:j + 2]):
+                        mode = "tag"
+                    else:
+                        if c != "\n":
+                            chars[j] = " "
+                        j += 1
+            i = j
     return "".join(chars)
+
+
+def _type_parameters(text, name):
+    """Whether "<Name" opens TypeScript type parameters (a generic arrow) rather than a JSX
+    element: <T,>, <T extends U>, <T = unknown> (Codex on #33, 2367ade), and <const T,>. None of
+    these can start JSX, and reading one as an element would blank the code after it."""
+    if re.compile(r"\s*(?:,|=|extends\b)").match(text, name.end()):
+        return True
+    return name.group(0) == "<const" and bool(
+        re.compile(r"\s+[A-Za-z_$][\w$]*\s*(?:,|=|extends\b|>)").match(text, name.end()))
 
 
 MARKUP_PARTS = re.compile(r"(?is)(<!--.*?(?:--!?>|$))|(<(script|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\3\s*>|$))"
@@ -2324,10 +2386,15 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False):
         # misread (a TS cast taken for a tag) can only add, never hide (Codex on #33, 854114a).
         # In a .jsx or .tsx file JSX is the grammar, so only that reading counts: its text is text
         # (<p>fetch(url)</p>; Codex on #33, 59fd21c). Elsewhere both readings are kept.
-        if jsx:
-            found = _offline_script(_jsx_view(text), same_origin)
+        try:
+            view = _jsx_view(text)
+        except ValueError:
+            found.append("JSX nested too deeply to read (fails closed)")
         else:
-            found += [api for api in _offline_script(_jsx_view(text), same_origin) if api not in found]
+            if jsx:
+                found = _offline_script(view, same_origin)
+            else:
+                found += [api for api in _offline_script(view, same_origin) if api not in found]
     if markup:
         found += _meta_refresh_urls(text)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw

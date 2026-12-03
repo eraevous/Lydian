@@ -603,7 +603,8 @@ class OfflinePromise(unittest.TestCase):
         # JSX text in a .jsx/.tsx file is text.
         for rel, source in [("src/i.html", '<div title="<script>fetch(url)</script>">x</div>'),
                             ("src/c.jsx", "const App = () => <p>fetch(url)</p>;"),
-                            ("src/c.tsx", "export const A = () => <p>new WebSocket(u) and fetch(x)</p>;")]:
+                            ("src/c.tsx", "export const A = () => <p>new WebSocket(u) and fetch(x)</p>;"),
+                            ("src/c.jsx", "const A = () => <div>{ok && <p>Don't fetch(u) here, it's text</p>}</div>;")]:
             with self.subTest(source=source):
                 for stale in ("src/i.html", "src/c.jsx", "src/c.tsx"):
                     (self.repo / stale).unlink(missing_ok=True)
@@ -616,11 +617,30 @@ class OfflinePromise(unittest.TestCase):
                             ("src/c.jsx", "const App = () => <p>{fetch(url)}</p>;"),
                             ("src/c.tsx", "const f = <T,>(x: T) => fetch(x);"),
                             ("src/c.tsx", "const g = <T extends object>(x: T) => fetch(x);"),
-                            ("src/c.tsx", "const h = (<T,>(x: T) => x);\nfetch(u);")]:
+                            ("src/c.tsx", "const h = (<T,>(x: T) => x);\nfetch(u);"),
+                            # Codex on #33 (2367ade): a defaulted or const type parameter, and JSX
+                            # nested in an expression container.
+                            ("src/c.tsx", "const load = <T = unknown>(x: T) => fetch(String(x));"),
+                            ("src/c.tsx", "const k = <const T,>(x: T) => fetch(x);"),
+                            ("src/c.jsx", "const App = () => <div>{ok && <p>Don't <button onClick={() => fetch(url)}>Load</button> until it's ready</p>}</div>;"),
+                            ("src/c.js", "const App = () => <div>{ok && <p>Don't <button onClick={() => fetch(url)}>Load</button> until it's ready</p>}</div>;"),
+                            ("src/c.jsx", "const A = () => <ul>{xs.map(x => <li key={x}>It's {x} <a onClick={() => go(x)}>y</a> isn't {fetch(x)}</li>)}</ul>;")]:
             with self.subTest(source=source):
-                for stale in ("src/i.html", "src/c.jsx", "src/c.tsx"):
+                for stale in ("src/i.html", "src/c.jsx", "src/c.tsx", "src/c.js"):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.flags(rel, source + "\n", "fetch")
+
+    def test_many_slashes_and_deep_jsx(self):
+        # The JS scanner no longer rebuilds all the code scanned so far at every "/" (many
+        # slashes were quadratic), and JSX nested past any real component fails closed quickly.
+        import time
+        start = time.monotonic()
+        kit.code_only("a/" * 20000 + "x = (a)/(b)/" * 3000, False)
+        self.assertLess(time.monotonic() - start, 3.0)
+        start = time.monotonic()
+        found = kit._offline_web("(<a>{" * 5000 + "}</a>)" * 5000, False, False, None, True)
+        self.assertLess(time.monotonic() - start, 3.0)
+        self.assertIn("JSX nested too deeply to read (fails closed)", found)
 
     def test_unclosed_markup_stays_linear(self):
         # A file of unclosed opening tags is read in linear time (each "<script type=" was
