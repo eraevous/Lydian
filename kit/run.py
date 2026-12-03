@@ -2368,6 +2368,16 @@ SCRIPT_ELEMENT = re.compile(r"(?is)<script(?=[\s/>]|$)((?>(?:[^>\"']|\"[^\"]*\"|
 MARKUP_PARTS_NO_TEXTAREA = re.compile(MARKUP_PARTS.pattern.replace(
     r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))", "|((?!))"))
 assert MARKUP_PARTS_NO_TEXTAREA.groups == MARKUP_PARTS.groups and "textarea" not in MARKUP_PARTS_NO_TEXTAREA.pattern
+# In HTML (not inside SVG or MathML) more elements hold only text, so no script or handler in them
+# runs (Codex on #33, 7bad8a1): title (escapable, like textarea), xmp, iframe, noembed, noframes,
+# noscript (raw text with scripting on, the only case where a script could run at all), and
+# plaintext, which holds the rest of the document. They take the textarea group's place.
+TEXT_ONLY = ("textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")
+MARKUP_PARTS_HTML = re.compile(MARKUP_PARTS.pattern.replace(
+    r"|(<textarea(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</textarea(?=[\s/>])[^>]*>?|$))",
+    "|(" + "|".join(rf"<{name}(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</{name}(?=[\s/>])[^>]*>?|$)"
+                    for name in TEXT_ONLY) + r"|<plaintext(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*)"), re.I | re.S)
+assert MARKUP_PARTS_HTML.groups == MARKUP_PARTS.groups and "plaintext" in MARKUP_PARTS_HTML.pattern
 JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "application/x-ecmascript",
             "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
             "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
@@ -2407,7 +2417,7 @@ def _markup_parts(text, textarea, expressions=None):
         yield from (MARKUP_PARTS if textarea else MARKUP_PARTS_NO_TEXTAREA).finditer(text)
         return
     pos, foreign, count = 0, [], {"svg": 0, "math": 0}   # count keeps "is one open" O(1)
-    while (m := (MARKUP_PARTS_NO_TEXTAREA if foreign else MARKUP_PARTS).search(text, pos)):
+    while (m := (MARKUP_PARTS_NO_TEXTAREA if foreign else MARKUP_PARTS_HTML).search(text, pos)):
         yield m
         pos = m.end()
         name = m.group(5) and TAG_NAME.match(m.group(5))
@@ -2520,8 +2530,8 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
         if (bodies and m.group(2) and not scripts) or (rcdata and m.group(4)):
             # Only the contents: the opening tag stays readable, and the closing tag stays so the
             # element still ends where it did.
-            head = re.match(r"(?is)<(?:script|style|textarea)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
-            tail = re.search(r"(?is)</(?:script|style|textarea)(?=[\s/>])[^>]*>?$", m.group(0))
+            head = re.match(r"(?is)<(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript|plaintext)(?=[\s/>]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?", m.group(0)).group(0)
+            tail = re.search(r"(?is)</(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)(?=[\s/>])[^>]*>?$", m.group(0))
             end = len(m.group(0)) - (len(tail.group(0)) if tail else 0)
             return head + re.sub(r"[^\n]", " ", m.group(0)[len(head):max(len(head), end)]) + m.group(0)[max(len(head), end):]
         keep = not m.group(1) and not (scripts and m.group(2)) and not (tags and m.group(5))
@@ -2685,7 +2695,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
             else:
                 found += [api for api in dict.fromkeys(seen) if api not in found]
     if markup:
-        found += _meta_refresh_urls(text)
+        found += _meta_refresh_urls(text) + _import_map_urls(text)
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
         # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
         for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True)):
@@ -2701,6 +2711,42 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0):
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     return found + _absolute_urls(text)
+
+
+def _import_map_urls(text):
+    """The absolute targets of <script type="importmap"> elements, which point module specifiers
+    at URLs the page then loads (Codex on #33, 7bad8a1). The map is read as JSON, so escapes are
+    decoded; every string value counts, scoped mappings included. A map that isn't JSON is
+    ignored by the browser, but every string literal in it is still read, failing closed. Each
+    target is read as the URL parser reads it: tabs and line breaks dropped, edge spaces and
+    controls stripped. Reported like any absolute URL, so an allow line names the host."""
+    found = []
+    for part in MARKUP_PARTS.finditer(text):
+        script = part.group(2) and part.group(3).lower() == "script" and SCRIPT_ELEMENT.match(part.group(2))
+        if not script or script.group(2) is None:
+            continue
+        kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
+                     if attr.group(1).lower() == "type"), None)
+        kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
+        if kind.strip(" \t\n\f\r").lower() != "importmap":
+            continue
+        try:
+            values, stack = [], [json.loads(script.group(2))]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, dict):
+                    stack += item.values()
+                elif isinstance(item, list):
+                    stack += item
+                elif isinstance(item, str):
+                    values.append(item)
+        except ValueError:
+            values = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', script.group(2))]
+        for value in values:
+            host = re.match(URL_HOST, re.sub(r"[\t\n\r]", "", value).strip(URL_STRIP))
+            if host:
+                found.append(f"absolute-url {host.group(1).lower()}")
+    return found
 
 
 REFRESH_CONTENT = re.compile(r"(?is)\s*[\d.]+[;,\s]\s*(?:url\s*=\s*)?[\"']?\s*([^\"']*)")

@@ -746,6 +746,47 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/c.vue", source + "\n"), 1)
         (self.repo / "src/c.vue").unlink()
 
+    def test_import_map_targets(self):
+        # Codex on #33 (7bad8a1): an import map points module specifiers at URLs the page then
+        # loads; its targets are read as JSON (escapes decoded), scoped ones included.
+        for source in ['<script type="importmap">{"imports":{"dependency":"https://cdn.example.com/library.js"}}</script>'
+                       '<script type="module">import "dependency";</script>',
+                       '<script type="importmap">{"scopes":{"/a/":{"x":"//cdn.example.com/x.js"}}}</script>',
+                       '<script type="importmap">{"imports":{"x":"https:\\/\\/cdn.example.com/x.js"}}</script>',
+                       '<script type="importmap">{"imports":{"x":"\\u0068ttps://cdn.example.com/x.js"}}</script>',
+                       '<script type=" ImportMap ">{"imports":{"x":" https://cdn.example.com/x.js"}}</script>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "absolute-url cdn.example.com")
+        # Clean decoy: same-origin targets load nothing from elsewhere.
+        (self.repo / "src/i.html").unlink()
+        self.assertEqual(self.clean("src/i.html", '<script type="importmap">{"imports":{"x":"/vendor/x.js",'
+                                                  '"y":"./y.js"}}</script>\n'), 1)
+        (self.repo / "src/i.html").unlink()
+
+    def test_text_only_html_elements(self):
+        # Codex on #33 (7bad8a1): title holds text (like textarea), and xmp, iframe, noembed,
+        # noframes, noscript and plaintext hold raw text, in HTML: no script or handler there runs.
+        for source in ["<title><script>fetch(url)</script></title>",
+                       '<xmp><button onclick="fetch(url)">Example</button></xmp>',
+                       "<iframe><script>fetch(url)</script></iframe>",
+                       "<noembed><script>fetch(url)</script></noembed>",
+                       "<noframes><b onclick=fetch(u)>x</b></noframes>",
+                       "<noscript><script>fetch(url)</script></noscript>",
+                       "<plaintext><script>fetch(url)</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        # Must-flag: inside SVG a title's children parse, the element ends at its own close tag,
+        # and a longer name is no such element.
+        for source in ["<svg><title><script>fetch(u)</script></title></svg>",
+                       "<title>x</title><script>fetch(u)</script>",
+                       "<xmp>x</xmp ><b onclick=fetch(u)>y</b>",
+                       "<titles><script>fetch(u)</script></titles>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+
     def test_meta_refresh_targets(self):
         # Codex security review on #33 (dfdafe5): a refresh to another origin is a navigation.
         for source in ['<meta http-equiv="refresh" content="0;url=https://evil.example/x">',
