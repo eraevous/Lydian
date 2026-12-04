@@ -3384,10 +3384,20 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
                 # elements were taken above, so a v-pre span can't hide one.
                 live = _blank_spans(live, pre)
-            entities = _xml_entities(text) if any(foreign for _, foreign in scripts) else {}
+            # In an XML document an entity's replacement can be markup, which makes elements no raw
+            # tag shows (<!ENTITY s "<script>...</script>"> and &s;; Codex security review on #33,
+            # bbe1774), so an .svg file's subset is read whether or not a raw script was found.
+            xml_document = not framework and textarea != "html"
+            entities = _xml_entities(text) if xml_document or any(foreign for _, foreign in scripts) else {}
+            used = _xml_content_refs(text) if xml_document else set()
             if entities is None:
-                notes.append(XML_PARAMETER_UNREAD)
+                # A parameter entity can declare any general entity, markup included: with a
+                # script, or with an entity used in the content that the reader can't account for.
+                if scripts or used - XML_PREDEFINED:
+                    notes.append(XML_PARAMETER_UNREAD)
                 entities = {}
+            elif any(entities.get(name) is not None and "<" in entities[name] for name in used):
+                notes.append(XML_ENTITY_MARKUP)
             budget = [XML_ENTITY_CAP]   # what entity expansion may add, for the whole document
             for script, foreign in scripts:
                 kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
@@ -3638,6 +3648,8 @@ XML_ENTITY_REF = re.compile(r"&([^\s&;<]+);")
 XML_ENTITY_OVERFLOW = "SVG entities expand too far to read (fails closed)"
 XML_PARAMETER_REF = re.compile(r"%[^\s%;<>&\"'\]]+;")
 XML_PARAMETER_UNREAD = "SVG parameter entity in the DOCTYPE, not read (fails closed)"
+XML_ENTITY_MARKUP = "SVG entity expands to markup, not read (fails closed)"
+XML_PREDEFINED = frozenset(("lt", "gt", "amp", "quot", "apos"))
 
 
 def _xml_char_refs(value):
@@ -3694,6 +3706,20 @@ def _xml_entities(text):
             if not waiting[user]:
                 ready.append(user)
     return expanded
+
+
+def _xml_content_refs(text):
+    """The entity names an XML document references in its content, after the DOCTYPE's internal
+    subset: comments, processing instructions and CDATA sections are dropped, since a reference
+    in them doesn't expand. Character references (&#60;) are not names. Read to fail closed on an
+    entity whose replacement is markup (Codex security review on #33, bbe1774)."""
+    start, opened = 0, XML_DOCTYPE_OPEN.search(text)
+    for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
+        start = token.end()
+        if token.group() == "]":
+            break
+    content = re.sub(r"(?s)<!\[CDATA\[.*?(?:\]\]>|$)|<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)", "", text[start:])
+    return {name for name in XML_ENTITY_REF.findall(content) if not name.startswith("#")}
 
 
 class _XmlEntityOverflow(Exception):
