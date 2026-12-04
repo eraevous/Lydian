@@ -2403,6 +2403,33 @@ class OfflinePromise(unittest.TestCase):
             with self.subTest(text=text):
                 self.flags("src/app.ts", text, "fetch")
 
+    def test_nested_fetch_references_stay_linear(self):
+        # Codex security review on #33 (d3beeb7): every fetch reference rescanned to its ")", so
+        # nested optional-member shapes (fetch ? (0, fetch ? (...)) : v) and nested same-origin
+        # calls (fetch('/api/' + (0, fetch(...)))) were quadratic: four depth-800 expressions took
+        # 25 s. Measured as growth: four times the depth must cost well under the sixteen times a
+        # quadratic scan would.
+        import time
+        def nested(depth, head, tail):
+            e = "v"
+            for _ in range(depth):
+                e = head + e + tail
+            return (e + ";\n") * 4
+        def cost(run):
+            start = time.monotonic()
+            run()
+            return time.monotonic() - start
+        for head, tail, same_origin in [("fetch ? (0, ", ") : v", False), ("fetch('/api/' + (0, ", "))", True)]:
+            with self.subTest(head=head):
+                small = cost(lambda: kit._offline_web(nested(200, head, tail), same_origin, False, None, True))
+                large = cost(lambda: kit._offline_web(nested(800, head, tail), same_origin, False, None, True))
+                self.assertLess(large, 8 * small + 0.5)
+        # The readings themselves are unchanged: a call inside the nest still fails.
+        self.assertIn("fetch", kit._offline_web(nested(50, "fetch ? (0, ", ") : v") + "fetch(u);\n",
+                                                False, False, None, True))
+        self.assertIn("fetch", kit._offline_web("fetch('/api/' + (0, a) ? 'https://x' : y);\n",
+                                                True, False, None, True))
+
     def test_fetch_calls_beside_a_colon_or_brace_still_fail(self):
         for text in ["const r = c ? fetch(u) : x;\n", "const r = c ?\n  fetch(u)\n  : x;\n",
                      "if (ok) { fetch(u) }\n", "const o = { r: fetch(u) };\n",

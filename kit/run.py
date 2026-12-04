@@ -2558,50 +2558,112 @@ def _ping_urls(text):
     return found
 
 
-def _replaces_value(code, i):
+def _replaces_value(code, i, brackets=None):
     """Whether the rest of a fetch's first argument, from i (just after "'/api/' +") to its top-level
     "," or ")", holds an operator that can hand fetch some other value than the prefixed string:
     a ternary, &&, || or ?? ('/api/' + r ? 'https://x' : y; Codex on #33, 86590fe). Inside
     brackets they only build the appended part, so only the top level counts. Strings are already
-    digests, so their contents can't forge one."""
-    depth = 0
-    while i < len(code):
+    digests, so their contents can't forge one. A bracketed group is skipped whole through
+    brackets (_bracket_closes(code), built once per file), so nested calls don't rescan each
+    other's arguments (Codex security review on #33, d3beeb7); one left open runs to the end,
+    as the count did."""
+    if brackets is None:
+        brackets = _bracket_closes(code)
+    n = len(code)
+    while i < n:
         c = code[i]
         if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            if not depth:
-                return False
-            depth -= 1
-        elif c == "," and not depth:
+            close = brackets.get(i)
+            if close is None:
+                return True
+            i = close + 1
+            continue
+        if c in ")]}" or c == ",":
             return False
-        elif not depth and (code.startswith("&&", i) or code.startswith("||", i)
-                            or (c == "?" and not re.match(r"\?\.(?!\d)", code[i:i + 3]))):
+        if code.startswith("&&", i) or code.startswith("||", i) \
+                or (c == "?" and not OPTIONAL_CHAIN.match(code, i)):
             return True
         i += 1
     return True
 
 
-def _method_definition(code, start):
+def _paren_closes(text):
+    """Every "(" in text mapped to the index of its ")", in one pass, skipping what _balanced_body
+    skips: quoted strings and /* */ comments. A "(" this pass reads as code starts _balanced_body
+    in the same state, so both find the same ")". One left open, or inside a quote or comment, is
+    absent, and an absent one is never a method definition, which can only flag, never hide. Codex security review on #33 (d3beeb7): rescanning to the ")" at every reference
+    made nested "fetch ? (0, fetch ? (...)) : v" quadratic."""
+    closes, stack, i, quote, n = {}, [], 0, None, len(text)
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c == "/" and text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                break
+            i = end + 2
+            continue
+        elif c in "\"'`":
+            quote = c
+        elif c == "(":
+            stack.append(i)
+        elif c == ")" and stack:
+            closes[stack.pop()] = i
+        i += 1
+    return closes
+
+
+def _bracket_closes(code):
+    """Every opening bracket in code mapped to the index of the closing one that brings the count
+    back, any kind matching any kind, as _replaces_value counts them. Strings are digests here."""
+    closes, stack = {}, []
+    for i, c in enumerate(code):
+        if c in "([{":
+            stack.append(i)
+        elif c in ")]}" and stack:
+            closes[stack.pop()] = i
+    return closes
+
+
+OPTIONAL_CHAIN = re.compile(r"\?\.(?!\d)")
+METHOD_MODIFIER = re.compile(
+    r"(?<![\w$.])(?:async|public|private|protected|static|readonly|abstract|override|get|set)\Z")
+OPTIONAL_PAREN = re.compile(r"fetch\s*(?:\?\s*)?\(")
+BODY_ON_LINE = re.compile(r"[ \t]*\{")
+TYPE_AFTER = re.compile(r"\s*:")
+
+
+def _method_definition(code, start, closes=None):
     """A bare fetch(...) at start that defines a method rather than calling one: a body follows the
     parameters on the same line (fetch(id) { ... }), or a type follows them (fetch(id: string): T;),
     and it begins a class, object or interface member. c ? fetch(u) : x and { r: fetch(u) } are
     still calls (fresh-context review, HO-LYD-20261202-4P34). An optional member (fetch?(id): T;)
     counts too; read as JS, "fetch ? (u) : v" only tests fetch, so another reference is needed to
-    call it, and that one is still flagged."""
+    call it, and that one is still flagged. closes is _paren_closes(code), built once per file, so
+    each reference costs only its own neighbourhood (Codex security review on #33, d3beeb7)."""
     if code[start:start + 5] != "fetch":
         return False
     # A TypeScript optional member (fetch?(id): T;) too. "?." stays a call: the "(" must follow "?".
-    paren = re.compile(r"fetch\s*(?:\?\s*)?\(").match(code, start)
+    paren = OPTIONAL_PAREN.match(code, start)
     if not paren:
         return False
-    body = _balanced_body(code, paren.end())
-    rest = code[paren.end() + len(body) + 1:]
-    before = code[:start].rstrip()
-    member = not before or before[-1] in "{};,*" or re.search(
-        r"(?<![\w$.])(?:async|public|private|protected|static|readonly|abstract|override|get|set)$", before)
+    j = start - 1
+    while j >= 0 and code[j].isspace():
+        j -= 1
+    member = j < 0 or code[j] in "{};,*" or METHOD_MODIFIER.search(code[max(0, j - 15):j + 1])
+    if not member:
+        return False
+    if closes is None:
+        closes = _paren_closes(code)
+    close = closes.get(paren.end() - 1)
+    if close is None:
+        return False
     # The body's "{" on the same line: after a line break, ASI could make it a block after a call.
-    return bool(member) and (re.match(r"[ \t]*\{", rest) is not None or rest.lstrip().startswith(":"))
+    return bool(BODY_ON_LINE.match(code, close + 1) or TYPE_AFTER.match(code, close + 1))
 
 
 def _offline_script(text, same_origin, html=False, ts=False):
@@ -2609,12 +2671,15 @@ def _offline_script(text, same_origin, html=False, ts=False):
     found = []
     literals = None
     approved = set()
+    brackets = None
+    # Built once per file, not per reference (Codex security review on #33, d3beeb7).
+    parens = _paren_closes(code) if "fetch" in code else {}
     # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
     # So are global.fetch (Node's alias of globalThis) and chained receivers (window.self.fetch,
     # top.fetch; Codex on #33, a098f20).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
     for m in re.finditer(r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
-        if _method_definition(code, m.start()):
+        if _method_definition(code, m.start(), parens):
             approved.add(m.start())
             continue
         if same_origin and m.group(2):
@@ -2631,14 +2696,15 @@ def _offline_script(text, same_origin, html=False, ts=False):
             if values and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or URL_CONTROLS.search(v)
                                   or (safe and not safe.search(v))
                                   for v in values) \
-                    and not (safe and _replaces_value(code, m.end())):
+                    and not (safe and _replaces_value(
+                        code, m.end(), (brackets := brackets if brackets is not None else _bracket_closes(code)))):
                 approved.add(m.start())
                 continue
         found.append("fetch")
     # Any other reference to fetch is network use too, called or not: fetch!(u), fetch<T>(u),
     # (fetch as any)(u), const f = window.fetch (Codex security review on #33, 2367ade). Only a
     # same-origin call approved above passes.
-    if any(r.start() not in approved and not _method_definition(code, r.start()) for r in re.finditer(
+    if any(r.start() not in approved and not _method_definition(code, r.start(), parens) for r in re.finditer(
             r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch(?![" + JS_ID + r"])", code)):
         found.append("fetch")
     # An escaped identifier (f\u0065tch) names whatever it spells: fail closed rather than decode
