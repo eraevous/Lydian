@@ -3316,18 +3316,25 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # elements were taken above, so a v-pre span can't hide one.
                 live = _blank_spans(live, pre)
             entities = _xml_entities(text) if any(foreign for _, foreign in scripts) else {}
+            budget = [XML_ENTITY_CAP]   # what entity expansion may add, for the whole document
             for script, foreign in scripts:
                 kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                              if attr.group(1).lower() == "type"), None)
                 kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
                 if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
-                    bodies.append((script.group(2), _xml_text(script.group(2), entities)) if foreign else script.group(2))
+                    if foreign:
+                        try:
+                            parsed = _xml_text(script.group(2), entities, budget)
+                        except _XmlEntityOverflow:
+                            notes.append(XML_ENTITY_OVERFLOW)
+                            parsed = _xml_text(script.group(2))
+                    bodies.append((script.group(2), parsed) if foreign else script.group(2))
                     # In a classic script, top-level "this" is the global object, so this.fetch is
                     # the global fetch (Codex on #33, 7d69bf1); a module's top-level this is
                     # undefined, and inside a function or class it is something else.
                     if not framework and kind.split(";")[0].strip(" \t\n\f\r").lower() != "module" and \
-                            any(_global_this_fetch(b) for b in ([script.group(2), _xml_text(script.group(2), entities)] if foreign else [script.group(2)])):
+                            any(_global_this_fetch(b) for b in ([script.group(2), parsed] if foreign else [script.group(2)])):
                         notes.append("fetch")
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
@@ -3548,48 +3555,111 @@ def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
     return [text] if text == plain else [text, plain]
 
 
-XML_DOCTYPE_SUBSET = re.compile(r"(?si)<!DOCTYPE[^\[>]*\[(.*?)\]\s*>")
+XML_DOCTYPE_OPEN = re.compile(r"""(?i)<!DOCTYPE(?:[^\["'>]|"[^"]*"|'[^']*')*\[""")
+# The internal subset's parts: comments, processing instructions, declarations read
+# quote-aware (so a "]>" or "-->" in an entity value is part of the value), the closing "]",
+# and anything else. A "]" that ends the subset is one outside all of these (Codex on #33, dc9b60a).
+XML_SUBSET_TOKEN = re.compile(r"""(?s)<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)|<!(?:[^"'>]|"[^"]*"|'[^']*')*>?|\]|[^<\]]+|<""")
 XML_ENTITY = re.compile(r"(?s)<!ENTITY\s+([^\s%\"'<>&;]+)\s+(?:\"([^\"]*)\"|'([^']*)')\s*>")
-XML_ENTITY_ROUNDS, XML_ENTITY_CAP = 8, 1 << 16
+XML_ENTITY_CAP = 1 << 16
+XML_ENTITY_REF = re.compile(r"&([^\s&;<]+);")
+XML_ENTITY_OVERFLOW = "SVG entities expand too far to read (fails closed)"
+
+
+def _xml_char_refs(value):
+    """An entity value's character references decoded, as an XML parser does when it reads the
+    declaration (Codex on #33, dc9b60a): <!ENTITY a "&#38;b;"> holds the text "&b;", which then
+    expands where a is used. A reference to no valid character is kept as written."""
+    def char(m):
+        code = int(m.group(1), 10) if m.group(1) else int(m.group(2), 16)
+        return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else m.group(0)
+    return re.sub(r"&#([0-9]+);|&#[xX]([0-9A-Fa-f]+);", char, value)
 
 
 def _xml_entities(text):
     """The internal general entities a document's DOCTYPE declares (<!ENTITY net "fetch">), which
-    an XML parser expands in script text (Codex security review on #33, 8b5b6ed). The first
-    declaration of a name wins, as in XML. Parameter and external entities are left out: neither
-    expands in content here, and nothing is ever fetched."""
+    an XML parser expands in script text (Codex security review on #33, 8b5b6ed), each mapped to
+    its full expansion, nested references included. The first declaration of a name wins, as in
+    XML; a declaration inside a DTD comment or processing instruction is none (dc9b60a).
+    Parameter and external entities are left out: neither expands in content here, and nothing
+    is ever fetched. An entity that refers to itself, directly or through others, is left out
+    too: using one makes the document not well-formed, so the parser runs none of its scripts.
+    Expansions share one XML_ENTITY_CAP budget; an entity past it maps to None, and using it
+    fails closed (_xml_expand)."""
     found = {}
-    subset = XML_DOCTYPE_SUBSET.search(text)
-    for m in XML_ENTITY.finditer(subset.group(1) if subset else ""):
-        found.setdefault(m.group(1), m.group(2) if m.group(2) is not None else m.group(3))
-    return found
-
-
-def _xml_expand(segment, entities):
-    """A text segment with declared entities expanded, nested ones too, in a bounded number of
-    rounds and a bounded size, so a self-referencing or exponential entity can't hang the reader.
-    Past either bound the segment stays as far as it got: a call it already spells is still read."""
-    if not entities:
-        return segment
-    ref = re.compile(r"&(" + "|".join(map(re.escape, sorted(entities, key=len, reverse=True))) + r");")
-    for _ in range(XML_ENTITY_ROUNDS):
-        expanded = ref.sub(lambda m: entities[m.group(1)], segment)
-        if expanded == segment or len(expanded) > XML_ENTITY_CAP:
+    opened = XML_DOCTYPE_OPEN.search(text)
+    for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
+        if token.group() == "]":
             break
-        segment = expanded
-    return segment
+        if (m := XML_ENTITY.fullmatch(token.group())):
+            found.setdefault(m.group(1), _xml_char_refs(m.group(2) if m.group(2) is not None else m.group(3)))
+    refs = {name: set(XML_ENTITY_REF.findall(value)) & found.keys() for name, value in found.items()}
+    # Kahn's order on "refers to": an entity is expanded once everything it uses is, so each
+    # value is read once; what is left waiting is on a cycle, or uses one, and is left out.
+    waiting = {name: len(names) for name, names in refs.items()}
+    users = {name: [] for name in found}
+    for name, names in refs.items():
+        for used in names:
+            users[used].append(name)
+    ready = [name for name, count in waiting.items() if not count]
+    expanded, budget = {}, [XML_ENTITY_CAP]
+    for name in ready:
+        try:
+            expanded[name] = _xml_expand(found[name], expanded, budget)
+        except _XmlEntityOverflow:
+            expanded[name] = None
+        else:
+            budget[0] -= len(expanded[name])
+        for user in users[name]:
+            waiting[user] -= 1
+            if not waiting[user]:
+                ready.append(user)
+    return expanded
 
 
-def _xml_text(body, entities=None):
+class _XmlEntityOverflow(Exception):
+    pass
+
+
+def _xml_expand(segment, entities, budget):
+    """A text segment with entity references replaced by their full expansions (_xml_entities),
+    in one pass; a name not declared (&lt;, &#38;) is left for _html_unescape. What expansion adds
+    is counted against budget, a one-item list holding the characters left for the whole
+    document, before anything is built, so an entity used many times, in one script or across
+    many, can't exhaust memory (Codex on #33, dc9b60a). Past it, or on an entity whose own
+    expansion was past it, _XmlEntityOverflow: the caller fails closed, since what a cap left
+    unread could be the call."""
+    if not entities or "&" not in segment:
+        return segment
+    parts, grown, pos = [], 0, 0
+    for m in XML_ENTITY_REF.finditer(segment):
+        if m.group(1) not in entities:
+            continue
+        value = entities[m.group(1)]
+        if value is None:
+            raise _XmlEntityOverflow
+        grown += len(value) - len(m.group(0))
+        if grown > budget[0]:
+            raise _XmlEntityOverflow
+        parts += [segment[pos:m.start()], value]
+        pos = m.end()
+    if not parts:
+        return segment
+    budget[0] -= max(grown, 0)
+    return "".join(parts) + segment[pos:]
+
+
+def _xml_text(body, entities=None, budget=None):
     """An SVG or MathML script's text as the parser hands it over: declared entities expanded,
     character references decoded, CDATA sections kept as written, their markers dropped (Codex on
     #33, 04ccd92), and comments and processing instructions outside CDATA dropped, as they are
-    nodes of their own (a39a615)."""
+    nodes of their own (a39a615). Raises _XmlEntityOverflow past the entity budget."""
+    budget = [XML_ENTITY_CAP] if budget is None else budget
     out, pos = [], 0
     for m in re.finditer(r"(?s)<!\[CDATA\[(.*?)(?:\]\]>|$)|<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)", body):
-        out += [_html_unescape(_xml_expand(body[pos:m.start()], entities)), m.group(1) or ""]
+        out += [_html_unescape(_xml_expand(body[pos:m.start()], entities, budget)), m.group(1) or ""]
         pos = m.end()
-    return "".join(out) + _html_unescape(_xml_expand(body[pos:], entities))
+    return "".join(out) + _html_unescape(_xml_expand(body[pos:], entities, budget))
 
 
 def _import_map_urls(text, textarea=True):

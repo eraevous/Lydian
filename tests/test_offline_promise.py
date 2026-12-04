@@ -1008,6 +1008,40 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
         (self.repo / "src/i.svg").unlink()
 
+    def test_svg_entity_subset_read_as_a_parser_reads_it(self):
+        # Codex on #33 (dc9b60a): a "]>" inside a quoted entity value doesn't end the subset; a
+        # character reference in a declaration is decoded when it is read, so "&#38;b;" becomes
+        # a reference to b; a declaration inside a DTD comment is none; nesting deeper than the
+        # old 8 rounds still expands; and expansion past the cap fails closed rather than
+        # leaving what follows unread.
+        big = "x" * 4096
+        for source in ['<!DOCTYPE svg [<!ENTITY pad "]>"><!ENTITY net "fetch">]><svg><script>&net;(u)</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY a "&#38;b;"><!ENTITY b "fetch">]><svg><script>&a;(u)</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY a "&#x26;b;"><!ENTITY b "fetch">]><svg><script>&a;(u)</script></svg>',
+                       '<!DOCTYPE svg [<!-- <!ENTITY net "console.log"> --><!ENTITY net "fetch">]><svg><script>&net;(u)</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY n1 "fetch"><!ENTITY n2 "&n1;"><!ENTITY n3 "&n2;"><!ENTITY n4 "&n3;"><!ENTITY n5 "&n4;">'
+                       '<!ENTITY n6 "&n5;"><!ENTITY n7 "&n6;"><!ENTITY n8 "&n7;"><!ENTITY n9 "&n8;"><!ENTITY n10 "&n9;">]>'
+                       '<svg><script>&n10;(u)</script></svg>']:
+            with self.subTest(source=source[:90]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", source + "\n", "fetch")
+        # Past the cap, before the call: one script, and the same spread over many scripts.
+        for scripts in ["<script>" + "&pad;" * 20 + "&net;(u)</script>",
+                        "<script>&pad;</script>" * 20 + "<script>&net;(u)</script>"]:
+            with self.subTest(scripts=scripts[:40]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", f'<!DOCTYPE svg [<!ENTITY pad "{big}"><!ENTITY net "fetch">]><svg>{scripts}</svg>\n',
+                           "fails closed")
+        # Clean decoys: the commented-out declaration of a name doesn't override the real one;
+        # a "]>" in a value doesn't open text after it; and modest repeated use stays under the cap.
+        for source in ['<!DOCTYPE svg [<!-- <!ENTITY net "fetch"> --><!ENTITY net "offline">]><svg><script>function offline(x) {} &net;(1);</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY pad "]>"><!ENTITY greet "hi">]><svg><script>console.log("&greet;&pad;")</script></svg>',
+                       f'<!DOCTYPE svg [<!ENTITY pad "{big}">]><svg><script>console.log("' + "&pad;" * 4 + '")</script></svg>']:
+            with self.subTest(source=source[:90]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
+        (self.repo / "src/i.svg").unlink()
+
     def test_cdata_holds_end_tags_in_svg_scripts(self):
         # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
         # element (and the code after the string) runs on.
