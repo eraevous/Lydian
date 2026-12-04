@@ -989,6 +989,25 @@ class OfflinePromise(unittest.TestCase):
         for stale in ("src/i.svg", "src/i.html"):
             (self.repo / stale).unlink(missing_ok=True)
 
+    def test_svg_internal_entities_expand_in_scripts(self):
+        # Codex security review on #33 (8b5b6ed): an XML document's internal entities expand in
+        # script text, so <!ENTITY net "fetch"> and &net;(...) call fetch.
+        for source in ['<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY net "fetch">]><svg xmlns="http://www.w3.org/2000/svg"><script>&net;(\'/api/leak\')</script></svg>',
+                       "<!DOCTYPE svg [\n  <!ENTITY a 'fe'>\n  <!ENTITY b \"&a;tch\">\n]>\n<svg><script>&b;(u)</script></svg>",
+                       '<!DOCTYPE svg [<!ENTITY n "f&#101;tch">]><svg><script>&n;(u)</script></svg>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", source + "\n", "fetch")
+        # Clean decoys: an entity that expands to ordinary text, entities kept literal in CDATA,
+        # and a self-referencing entity (not well-formed) that must not hang the reader.
+        for source in ['<!DOCTYPE svg [<!ENTITY greet "hello">]><svg><script>console.log("&greet;")</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY net "fetch">]><svg><script><![CDATA[ var s = "&net;"; ]]></script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY a "&a;&a;">]><svg><script>console.log("&a;")</script></svg>']:
+            with self.subTest(source=source):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
+        (self.repo / "src/i.svg").unlink()
+
     def test_cdata_holds_end_tags_in_svg_scripts(self):
         # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
         # element (and the code after the string) runs on.
@@ -1729,6 +1748,23 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
         (self.repo / "src/i.html").unlink()
 
+    def test_postfix_field_continued_by_a_binary_operator_keeps_instance_this(self):
+        # Codex on #33 (8b5b6ed): after y++ a line starting with a binary operator continues the
+        # initializer, so the array after "+" is an operand and this.fetch is the instance's.
+        for source in ["<script>class C { x = y++\n + [this.fetch('/api/leak')]; fetch(u) { return 1; } }</script>",
+                       "<script>class C { x = y--\n || [this.fetch(u)]; fetch(u) { return 1; } }</script>",
+                       "<script>class C { x = y++\n , [this.fetch(u)]; fetch(u) { return 1; } }</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.html", source + "\n"), 1)
+        # Must-flag: "++", "?." and "[" can't follow y++, so the field ends at the line break.
+        for source in ["<script>class C { x = y++\n ++[this.fetch(u)]() {} }</script>",
+                       "<script>class C { x = y++\n [this.fetch(u)]() {} }</script>"]:
+            with self.subTest(source=source):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source + "\n", "fetch")
+        (self.repo / "src/i.html").unlink()
+
     def test_network_names_end_at_identifier_characters(self):
         # Codex on #33 (37d1afb): a combining mark or a joiner continues an identifier, so
         # "a\u0301fetch" and "x\u200dWebSocket" are other names (clean decoys).
@@ -2263,6 +2299,18 @@ class OfflinePromise(unittest.TestCase):
             with self.subTest(body=body):
                 self.flags("src/a.py", "from asyncio import get_running_loop as current\nasync def m():\n"
                            f"    {body}\n", "asyncio loop.create_connection")
+
+    def test_python_event_loop_dns_lookups_fail(self):
+        # Codex security review on #33, 8b5b6ed: loop.getaddrinfo and getnameinfo resolve names.
+        for head, body in [("import asyncio\n", "await asyncio.get_running_loop().getaddrinfo(host, 443)"),
+                           ("import asyncio\n", "loop = asyncio.get_running_loop()\n    await loop.getnameinfo(('1.2.3.4', 80))"),
+                           ("from asyncio import get_running_loop as current\n", "ev = current()\n    await ev.getaddrinfo(host, 443)")]:
+            with self.subTest(body=body):
+                self.flags("src/a.py", head + "async def m(host):\n    " + body + "\n", "asyncio loop.get")
+
+    def test_python_getaddrinfo_on_other_receiver_passes(self):
+        self.assertEqual(self.clean("src/a.py", "import asyncio\nasync def m(cache):\n    await asyncio.sleep(0)\n"
+                                    "    return cache.getaddrinfo('h')\n"), 1)
 
     def test_python_aliased_non_getter_passes(self):
         self.assertEqual(self.clean("src/a.py", "import asyncio\nfrom db import get_pool as current\n"

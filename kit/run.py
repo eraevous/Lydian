@@ -908,7 +908,11 @@ def _field_ends_at_newline(code, at):
         return False
     postfix = re.search(r"[" + JS_ID + r")\]]\s*(?:\+\+|--)$", before)
     if postfix:
-        return True   # y++ can't take a [index], a call or a member after it
+        # y++ can't take a [index], a call, a member, "?." or another ++ after it, but a binary
+        # operator, "?", "," or in/instanceof continues the initializer (y++\n + [this.fetch(u)];
+        # Codex on #33, 8b5b6ed).
+        return not re.match(r"(?:\+(?!\+)|-(?!-)|[*/%<>&|^,:]|[=!]=|\?(?!\.(?!\d))|(?:in|instanceof)(?![" + JS_ID + r"]))",
+                            after)
     nxt = re.match(r"#?[" + JS_ID + r"]+", after)
     if not nxt or not re.search(r"[" + JS_ID + r")\]}\"'`]$", before):
         return False   # an operator, a bracket or a "." on either side continues the expression
@@ -2337,7 +2341,7 @@ GO_TLS = ("Dial", "DialWithDialer", "Dialer")
 GO_SMTP = ("Dial", "SendMail")
 # Protocol-style asyncio reaches the network through the event loop (loop.create_connection(...)).
 OFFLINE_PY_LOOP = ("create_connection", "create_server", "create_datagram_endpoint", "create_unix_connection",
-                   "sock_connect", "start_tls")
+                   "sock_connect", "start_tls", "getaddrinfo", "getnameinfo")
 OFFLINE_PY_LOOP_GETTERS = ("get_event_loop", "get_running_loop", "new_event_loop")
 
 
@@ -3311,18 +3315,19 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # v-pre subtrees are shown as written: no handler, directive or {{ }} there runs. Script
                 # elements were taken above, so a v-pre span can't hide one.
                 live = _blank_spans(live, pre)
+            entities = _xml_entities(text) if any(foreign for _, foreign in scripts) else {}
             for script, foreign in scripts:
                 kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                              if attr.group(1).lower() == "type"), None)
                 kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
                 if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
-                    bodies.append((script.group(2), _xml_text(script.group(2))) if foreign else script.group(2))
+                    bodies.append((script.group(2), _xml_text(script.group(2), entities)) if foreign else script.group(2))
                     # In a classic script, top-level "this" is the global object, so this.fetch is
                     # the global fetch (Codex on #33, 7d69bf1); a module's top-level this is
                     # undefined, and inside a function or class it is something else.
                     if not framework and kind.split(";")[0].strip(" \t\n\f\r").lower() != "module" and \
-                            any(_global_this_fetch(b) for b in ([script.group(2), _xml_text(script.group(2))] if foreign else [script.group(2)])):
+                            any(_global_this_fetch(b) for b in ([script.group(2), _xml_text(script.group(2), entities)] if foreign else [script.group(2)])):
                         notes.append("fetch")
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
@@ -3543,15 +3548,48 @@ def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
     return [text] if text == plain else [text, plain]
 
 
-def _xml_text(body):
-    """An SVG or MathML script's text as the parser hands it over: character references decoded,
-    CDATA sections kept as written, their markers dropped (Codex on #33, 04ccd92), and comments and
-    processing instructions outside CDATA dropped, as they are nodes of their own (a39a615)."""
+XML_DOCTYPE_SUBSET = re.compile(r"(?si)<!DOCTYPE[^\[>]*\[(.*?)\]\s*>")
+XML_ENTITY = re.compile(r"(?s)<!ENTITY\s+([^\s%\"'<>&;]+)\s+(?:\"([^\"]*)\"|'([^']*)')\s*>")
+XML_ENTITY_ROUNDS, XML_ENTITY_CAP = 8, 1 << 16
+
+
+def _xml_entities(text):
+    """The internal general entities a document's DOCTYPE declares (<!ENTITY net "fetch">), which
+    an XML parser expands in script text (Codex security review on #33, 8b5b6ed). The first
+    declaration of a name wins, as in XML. Parameter and external entities are left out: neither
+    expands in content here, and nothing is ever fetched."""
+    found = {}
+    subset = XML_DOCTYPE_SUBSET.search(text)
+    for m in XML_ENTITY.finditer(subset.group(1) if subset else ""):
+        found.setdefault(m.group(1), m.group(2) if m.group(2) is not None else m.group(3))
+    return found
+
+
+def _xml_expand(segment, entities):
+    """A text segment with declared entities expanded, nested ones too, in a bounded number of
+    rounds and a bounded size, so a self-referencing or exponential entity can't hang the reader.
+    Past either bound the segment stays as far as it got: a call it already spells is still read."""
+    if not entities:
+        return segment
+    ref = re.compile(r"&(" + "|".join(map(re.escape, sorted(entities, key=len, reverse=True))) + r");")
+    for _ in range(XML_ENTITY_ROUNDS):
+        expanded = ref.sub(lambda m: entities[m.group(1)], segment)
+        if expanded == segment or len(expanded) > XML_ENTITY_CAP:
+            break
+        segment = expanded
+    return segment
+
+
+def _xml_text(body, entities=None):
+    """An SVG or MathML script's text as the parser hands it over: declared entities expanded,
+    character references decoded, CDATA sections kept as written, their markers dropped (Codex on
+    #33, 04ccd92), and comments and processing instructions outside CDATA dropped, as they are
+    nodes of their own (a39a615)."""
     out, pos = [], 0
     for m in re.finditer(r"(?s)<!\[CDATA\[(.*?)(?:\]\]>|$)|<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)", body):
-        out += [_html_unescape(body[pos:m.start()]), m.group(1) or ""]
+        out += [_html_unescape(_xml_expand(body[pos:m.start()], entities)), m.group(1) or ""]
         pos = m.end()
-    return "".join(out) + _html_unescape(body[pos:])
+    return "".join(out) + _html_unescape(_xml_expand(body[pos:], entities))
 
 
 def _import_map_urls(text, textarea=True):
