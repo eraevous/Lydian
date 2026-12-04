@@ -3385,6 +3385,9 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # elements were taken above, so a v-pre span can't hide one.
                 live = _blank_spans(live, pre)
             entities = _xml_entities(text) if any(foreign for _, foreign in scripts) else {}
+            if entities is None:
+                notes.append(XML_PARAMETER_UNREAD)
+                entities = {}
             budget = [XML_ENTITY_CAP]   # what entity expansion may add, for the whole document
             for script, foreign in scripts:
                 kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
@@ -3633,6 +3636,8 @@ XML_ENTITY = re.compile(r"(?s)<!ENTITY\s+([^\s%\"'<>&;]+)\s+(?:\"([^\"]*)\"|'([^
 XML_ENTITY_CAP = 1 << 16
 XML_ENTITY_REF = re.compile(r"&([^\s&;<]+);")
 XML_ENTITY_OVERFLOW = "SVG entities expand too far to read (fails closed)"
+XML_PARAMETER_REF = re.compile(r"%[^\s%;<>&\"'\]]+;")
+XML_PARAMETER_UNREAD = "SVG parameter entity in the DOCTYPE, not read (fails closed)"
 
 
 def _xml_char_refs(value):
@@ -3654,12 +3659,17 @@ def _xml_entities(text):
     is ever fetched. An entity that refers to itself, directly or through others, is left out
     too: using one makes the document not well-formed, so the parser runs none of its scripts.
     Expansions share one XML_ENTITY_CAP budget; an entity past it maps to None, and using it
-    fails closed (_xml_expand)."""
+    fails closed (_xml_expand). A parameter-entity reference in the subset (%defs;) can declare
+    whatever its text holds (<!ENTITY % defs "<!ENTITY net 'fetch'>">), and this reader doesn't
+    expand those: the whole map is then None, and the caller fails closed (Codex security review
+    on #33, 2402058). A "%" inside a declaration, comment or processing instruction is text."""
     found = {}
     opened = XML_DOCTYPE_OPEN.search(text)
     for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
         if token.group() == "]":
             break
+        if not token.group().startswith("<") and XML_PARAMETER_REF.search(token.group()):
+            return None
         if (m := XML_ENTITY.fullmatch(token.group())):
             found.setdefault(m.group(1), _xml_char_refs(m.group(2) if m.group(2) is not None else m.group(3)))
     refs = {name: set(XML_ENTITY_REF.findall(value)) & found.keys() for name, value in found.items()}

@@ -1042,6 +1042,28 @@ class OfflinePromise(unittest.TestCase):
                 self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
         (self.repo / "src/i.svg").unlink()
 
+    def test_svg_parameter_entity_references_fail_closed(self):
+        # Codex security review on #33 (2402058): a parameter entity referenced in the DOCTYPE
+        # subset (<!ENTITY % defs "<!ENTITY net 'fetch'>"> %defs;) declares what its text holds,
+        # so Expat reads &net; as fetch. The reader doesn't expand parameter entities; a document
+        # that references one in its subset and carries a script fails closed instead.
+        for source in ['<!DOCTYPE svg [<!ENTITY % defs "<!ENTITY net \'fetch\'>"> %defs;]><svg><script>&net;(\'/api/leak\')</script></svg>',
+                       '<!DOCTYPE svg [\n  <!ENTITY % defs "<!ENTITY net \'fetch\'>">\n  %defs;\n]>\n<svg><script>&net;(u)</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY % ext SYSTEM "defs.dtd">%ext;]><svg><script>&net;(u)</script></svg>']:
+            with self.subTest(source=source[:90]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", source + "\n", "fails closed")
+        # Clean decoys: a parameter entity declared but never referenced declares nothing; a "%"
+        # inside an entity value or a DTD comment is text, not a reference; and a document with
+        # no script has nothing to read.
+        for source in ['<!DOCTYPE svg [<!ENTITY % unused "<!ENTITY net \'fetch\'>">]><svg><script>console.log(1)</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY pct "100%;"><!-- %note; -->]><svg><script>console.log("&pct;")</script></svg>',
+                       '<!DOCTYPE svg [<!ENTITY % defs "<!ENTITY a \'b\'>"> %defs;]><svg><rect width="1"/></svg>']:
+            with self.subTest(source=source[:90]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
+        (self.repo / "src/i.svg").unlink()
+
     def test_cdata_holds_end_tags_in_svg_scripts(self):
         # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
         # element (and the code after the string) runs on.
