@@ -2586,10 +2586,13 @@ def _method_definition(code, start):
     """A bare fetch(...) at start that defines a method rather than calling one: a body follows the
     parameters on the same line (fetch(id) { ... }), or a type follows them (fetch(id: string): T;),
     and it begins a class, object or interface member. c ? fetch(u) : x and { r: fetch(u) } are
-    still calls (fresh-context review, HO-LYD-20261202-4P34)."""
+    still calls (fresh-context review, HO-LYD-20261202-4P34). An optional member (fetch?(id): T;)
+    counts too; read as JS, "fetch ? (u) : v" only tests fetch, so another reference is needed to
+    call it, and that one is still flagged."""
     if code[start:start + 5] != "fetch":
         return False
-    paren = re.compile(r"fetch\s*\(").match(code, start)
+    # A TypeScript optional member (fetch?(id): T;) too. "?." stays a call: the "(" must follow "?".
+    paren = re.compile(r"fetch\s*(?:\?\s*)?\(").match(code, start)
     if not paren:
         return False
     body = _balanced_body(code, paren.end())
@@ -2635,7 +2638,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # Any other reference to fetch is network use too, called or not: fetch!(u), fetch<T>(u),
     # (fetch as any)(u), const f = window.fetch (Codex security review on #33, 2367ade). Only a
     # same-origin call approved above passes.
-    if any(r.start() not in approved for r in re.finditer(
+    if any(r.start() not in approved and not _method_definition(code, r.start()) for r in re.finditer(
             r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch(?![" + JS_ID + r"])", code)):
         found.append("fetch")
     # An escaped identifier (f\u0065tch) names whatever it spells: fail closed rather than decode

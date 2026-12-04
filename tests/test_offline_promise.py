@@ -2386,6 +2386,23 @@ class OfflinePromise(unittest.TestCase):
                     old.unlink()
                 self.assertEqual(self.clean(rel, text), 1)
 
+    def test_optional_methods_named_fetch_pass(self):
+        # Known false positive since 2026-12-03 (HO-LYD-20261202-4P34): a TypeScript optional member.
+        for rel, text in [("src/a.ts", "interface Api { fetch?(id: string): Promise<Item>; }\n"),
+                          ("src/a.ts", "abstract class Repo { fetch?(): void; }\n"),
+                          ("src/a.ts", "class Repo {\n  fetch?(id: string) {\n    return this.items[id];\n  }\n}\n")]:
+            with self.subTest(text=text):
+                for old in (self.repo / "src").iterdir():
+                    old.unlink()
+                self.assertEqual(self.clean(rel, text), 1)
+
+    def test_fetch_beside_an_optional_member_shape_still_fails(self):
+        for text in ["go(); fetch?.(u);\n", "go();\nfetch ? (u) : fetch(v);\n",
+                     "const f = c, g = fetch ? (u) : fetch;\n", "const g = c ? fetch : (u);\n",
+                     "interface Api { fetch?(id: string): Promise<Item>; }\nfetch(u);\n"]:
+            with self.subTest(text=text):
+                self.flags("src/app.ts", text, "fetch")
+
     def test_fetch_calls_beside_a_colon_or_brace_still_fail(self):
         for text in ["const r = c ? fetch(u) : x;\n", "const r = c ?\n  fetch(u)\n  : x;\n",
                      "if (ok) { fetch(u) }\n", "const o = { r: fetch(u) };\n",
