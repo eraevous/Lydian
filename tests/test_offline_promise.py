@@ -1054,11 +1054,12 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/i.svg").unlink(missing_ok=True)
                 self.flags("src/i.svg", source + "\n", "fails closed")
         # Clean decoys: a parameter entity declared but never referenced declares nothing; a "%"
-        # inside an entity value or a DTD comment is text, not a reference; and a document with
-        # no script has nothing to read.
+        # inside an entity value or a DTD comment is text, not a reference. (A referenced one with
+        # no script used to pass too, until Codex showed it can declare an ATTLIST default handler;
+        # see test_svg_parameter_entities_and_attlist_defaults_read_as_a_parser_does.)
         for source in ['<!DOCTYPE svg [<!ENTITY % unused "<!ENTITY net \'fetch\'>">]><svg><script>console.log(1)</script></svg>',
                        '<!DOCTYPE svg [<!ENTITY pct "100%;"><!-- %note; -->]><svg><script>console.log("&pct;")</script></svg>',
-                       '<!DOCTYPE svg [<!ENTITY % defs "<!ENTITY a \'b\'>"> %defs;]><svg><rect width="1"/></svg>']:
+                       '<!DOCTYPE svg [<!ENTITY % unused "<!ATTLIST svg onload CDATA \'fetch(u)\'>">]><svg><rect width="1"/></svg>']:
             with self.subTest(source=source[:90]):
                 (self.repo / "src/i.svg").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
@@ -1085,7 +1086,7 @@ class OfflinePromise(unittest.TestCase):
                        '<!DOCTYPE svg [<!ENTITY s "<script>fetch(u)</script>">]><svg><!-- &s; --><style><![CDATA[ /* &s; */ ]]></style></svg>',
                        '<!DOCTYPE svg [<!ENTITY ns_svg "http://www.w3.org/2000/svg"><!ENTITY ns_x "http://ns.adobe.com/Extensibility/1.0/">]>'
                        '<svg xmlns="&ns_svg;" xmlns:x="&ns_x;"><text>a &amp; b &lt; c</text></svg>',
-                       '<!DOCTYPE svg [<!ENTITY % defs "<!ENTITY a \'b\'>"> %defs;]><svg><text>a &amp; b &#60; c</text></svg>']:
+                       '<!DOCTYPE svg [<!ENTITY % unused "<!ENTITY a \'b\'>">]><svg><text>a &amp; b &#60; c</text></svg>']:
             with self.subTest(source=source[:90]):
                 (self.repo / "src/i.svg").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
@@ -1113,6 +1114,36 @@ class OfflinePromise(unittest.TestCase):
         for source in ['<!DOCTYPE svg [<!ENTITY n "console">]><svg onload="&n;.log(1)" fill="&n;"/>',
                        '<!DOCTYPE svg [<!ATTLIST svg fill CDATA "red" onload CDATA #IMPLIED>]><svg/>',
                        f'<!DOCTYPE svg [<!ENTITY p "{pad}">]><svg><text>&p;&p;</text></svg>']:
+            with self.subTest(source=source[:90]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)
+        (self.repo / "src/i.svg").unlink()
+
+    def test_svg_parameter_entities_and_attlist_defaults_read_as_a_parser_does(self):
+        # Codex on #33 (e500d58), three findings:
+        # - security: a referenced parameter entity can declare <!ATTLIST svg onload ...> with no
+        #   raw script and no general entity used, so in an XML document it now fails closed;
+        # - security: a DOCTYPE spelled inside a prolog comment or processing instruction shadowed
+        #   the real one, so its entities went unread; the real DOCTYPE is found outside them;
+        # - code: an ATTLIST default reaches only elements of its type that don't set the
+        #   attribute themselves, and the first declaration of an attribute wins, as in XML.
+        for source, why in [('<!DOCTYPE svg [<!ENTITY % defs "<!ATTLIST svg onload CDATA \'fetch(u)\'>"> %defs;]><svg xmlns="http://www.w3.org/2000/svg"/>', "fails closed"),
+                            ('<!DOCTYPE svg [<!ENTITY % ext SYSTEM "defs.dtd">%ext;]><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>', "fails closed"),
+                            ('<!-- <!DOCTYPE svg [ ]> --><!DOCTYPE svg [<!ENTITY net "fetch">]><svg xmlns="http://www.w3.org/2000/svg" onload="&net;(u)"/>', "fetch"),
+                            ('<?xml version="1.0"?><?note <!DOCTYPE svg [ ]> ?><!DOCTYPE svg [<!ENTITY net "fetch">]><svg><script>&net;(u)</script></svg>', "fetch"),
+                            ('<!-- <!DOCTYPE svg [ ]> --><!DOCTYPE svg [<!ENTITY s "<script>fetch(u)</script>">]><svg>&s;</svg>', "fails closed"),
+                            ('<!DOCTYPE svg [<!ATTLIST g onload CDATA "fetch(u)">]><svg onload="console.log(1)"><g/></svg>', "fetch"),
+                            ('<!DOCTYPE svg [<!ATTLIST svg onload CDATA "fetch(u)"><!ATTLIST svg onload CDATA "console.log(1)">]><svg/>', "fetch")]:
+            with self.subTest(source=source[:90]):
+                (self.repo / "src/i.svg").unlink(missing_ok=True)
+                self.flags("src/i.svg", source + "\n", why)
+        # Clean decoys: an explicit handler overrides the default; a default for an element type
+        # the document doesn't have; a DOCTYPE shown in a prolog comment is no DOCTYPE; the second
+        # declaration of an attribute is ignored.
+        for source in ['<!DOCTYPE svg [<!ATTLIST svg onload CDATA "fetch(u)">]><svg xmlns="http://www.w3.org/2000/svg" onload="console.log(1)"/>',
+                       '<!DOCTYPE svg [<!ATTLIST foo onload CDATA "fetch(u)">]><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+                       '<!-- e.g. <!DOCTYPE svg [<!ATTLIST svg onload CDATA "fetch(u)">]> --><svg xmlns="http://www.w3.org/2000/svg"/>',
+                       '<!DOCTYPE svg [<!ATTLIST svg onload CDATA "console.log(1)"><!ATTLIST svg onload CDATA "fetch(u)">]><svg/>']:
             with self.subTest(source=source[:90]):
                 (self.repo / "src/i.svg").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/i.svg", source + "\n"), 1)

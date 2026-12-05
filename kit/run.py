@@ -3393,7 +3393,10 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             if entities is None:
                 # A parameter entity can declare any general entity, markup included: with a
                 # script, or with an entity used in the content that the reader can't account for.
-                if scripts or used - XML_PREDEFINED:
+                # In an XML document it can also declare an ATTLIST default handler, which needs
+                # neither (<!ENTITY % d "<!ATTLIST svg onload CDATA 'fetch(u)'>"> %d;; Codex
+                # security review on #33, e500d58), so there it always fails closed.
+                if xml_document or scripts or used - XML_PREDEFINED:
                     notes.append(XML_PARAMETER_UNREAD)
                 entities = {}
             elif any(entities.get(name) is not None and "<" in entities[name] for name in used):
@@ -3467,10 +3470,17 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
                 # In an XML document the DOCTYPE's ATTLIST defaults are attributes too: a default
                 # handler runs on every element of that type with no tag showing it (f028160).
-                tags = [[(a.group(1), next((v for v in a.groups()[1:] if v), "")) for a in HTML_ATTR.finditer(tag.group(1))]
-                        for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea))]
-                if xml_document:
-                    tags.append(_xml_attlist_defaults(text))
+                masked = _markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)
+                defaults = _xml_attlist_defaults(text) if xml_document else {}
+                tags = []
+                for tag in HTML_TAG.finditer(masked):
+                    attrs = [(a.group(1), next((v for v in a.groups()[1:] if v), "")) for a in HTML_ATTR.finditer(tag.group(1))]
+                    # A default reaches only elements of its type that don't set the attribute
+                    # (Codex on #33, e500d58): an explicit onload replaces the declared one.
+                    declared = defaults.get(masked[tag.start() + 1:tag.start(1)], {})
+                    attrs += [(name, value) for name, value in declared.items()
+                              if all(name != given for given, _ in attrs)]
+                    tags.append(attrs)
                 for tag_attrs in tags:
                     for attr_name, value in tag_attrs:
                         if HANDLER_NAME.match(attr_name):
@@ -3662,6 +3672,9 @@ def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
 
 
 XML_DOCTYPE_OPEN = re.compile(r"""(?i)<!DOCTYPE(?:[^\["'>]|"[^"]*"|'[^']*')*\[""")
+# Where the real DOCTYPE can start: one spelled inside a comment, processing instruction or CDATA
+# section is text, so the scan steps over those (Codex security review on #33, e500d58).
+XML_DOCTYPE_SCAN = re.compile(r"(?s)<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)|<!\[CDATA\[.*?(?:\]\]>|$)|(?i:<!DOCTYPE)")
 # The internal subset's parts: comments, processing instructions, declarations read
 # quote-aware (so a "]>" or "-->" in an entity value is part of the value), the closing "]",
 # and anything else. A "]" that ends the subset is one outside all of these (Codex on #33, dc9b60a).
@@ -3674,6 +3687,18 @@ XML_PARAMETER_REF = re.compile(r"%[^\s%;<>&\"'\]]+;")
 XML_PARAMETER_UNREAD = "SVG parameter entity in the DOCTYPE, not read (fails closed)"
 XML_ENTITY_MARKUP = "SVG entity expands to markup, not read (fails closed)"
 XML_PREDEFINED = frozenset(("lt", "gt", "amp", "quot", "apos"))
+
+
+def _xml_subset_open(text):
+    """The match that opens the document's real DOCTYPE internal subset (up to its "["), or None.
+    A "<!DOCTYPE svg [ ]>" inside a prolog comment or processing instruction is not the DOCTYPE:
+    searching the raw text found it first, so the real subset's entities went unread while the
+    parser expanded them (Codex security review on #33, e500d58). The first DOCTYPE outside
+    comments, PIs and CDATA is the one; if it has no internal subset, there is none."""
+    for m in XML_DOCTYPE_SCAN.finditer(text):
+        if m.group().upper() == "<!DOCTYPE":
+            return XML_DOCTYPE_OPEN.match(text, m.start())
+    return None
 
 
 def _xml_char_refs(value):
@@ -3700,7 +3725,7 @@ def _xml_entities(text):
     expand those: the whole map is then None, and the caller fails closed (Codex security review
     on #33, 2402058). A "%" inside a declaration, comment or processing instruction is text."""
     found = {}
-    opened = XML_DOCTYPE_OPEN.search(text)
+    opened = _xml_subset_open(text)
     for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
         if token.group() == "]":
             break
@@ -3732,28 +3757,31 @@ def _xml_entities(text):
     return expanded
 
 
-XML_ATTLIST = re.compile(r"(?s)<!ATTLIST\s+[^\s>]+(.*)>")
+XML_ATTLIST = re.compile(r"(?s)<!ATTLIST\s+([^\s>]+)(.*)>")
 XML_ATTDEF = re.compile(r"""\s+([^\s"'>()|]+)\s+(?:NOTATION\s*)?(?:\([^)]*\)|[A-Za-z]+)\s+(?:#REQUIRED|#IMPLIED|(?:#FIXED\s+)?(?:"([^"]*)"|'([^']*)'))""")
 
 
 def _xml_attlist_defaults(text):
-    """The (attribute, default value) pairs the DOCTYPE's internal subset declares in ATTLIST
-    declarations (<!ATTLIST svg onload CDATA "fetch(u)">), which an XML parser gives every element
-    of that type, #FIXED ones included (Codex security review on #33, f028160). Character
-    references are decoded, as the parser does; entity references are left for the caller. A
-    declaration inside a DTD comment or processing instruction is none. An attribute with no
-    default (#REQUIRED, #IMPLIED) gives nothing."""
-    found = []
-    opened = XML_DOCTYPE_OPEN.search(text)
+    """The default values the DOCTYPE's internal subset declares in ATTLIST declarations
+    (<!ATTLIST svg onload CDATA "fetch(u)">), as {element name: {attribute: default}}. An XML
+    parser gives each default to every element of that type that doesn't set the attribute itself,
+    #FIXED ones included (Codex security review on #33, f028160); the caller applies them only so
+    (Codex on #33, e500d58). Names compare exactly, as in XML, and the first declaration of an
+    element's attribute wins. Character references are decoded, as the parser does; entity
+    references are left for the caller. A declaration inside a DTD comment or processing
+    instruction is none. An attribute with no default (#REQUIRED, #IMPLIED) gives nothing, but
+    still binds the name, so a later default for it is ignored."""
+    found = {}
+    opened = _xml_subset_open(text)
     for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
         if token.group() == "]":
             break
         if (m := XML_ATTLIST.fullmatch(token.group())):
-            for d in XML_ATTDEF.finditer(m.group(1)):
+            element = found.setdefault(m.group(1), {})
+            for d in XML_ATTDEF.finditer(m.group(2)):
                 value = d.group(2) if d.group(2) is not None else d.group(3)
-                if value is not None:
-                    found.append((d.group(1), _xml_char_refs(value)))
-    return found
+                element.setdefault(d.group(1), None if value is None else _xml_char_refs(value))
+    return {name: {a: v for a, v in attrs.items() if v is not None} for name, attrs in found.items()}
 
 
 def _xml_content_refs(text):
@@ -3761,7 +3789,7 @@ def _xml_content_refs(text):
     subset: comments, processing instructions and CDATA sections are dropped, since a reference
     in them doesn't expand. Character references (&#60;) are not names. Read to fail closed on an
     entity whose replacement is markup (Codex security review on #33, bbe1774)."""
-    start, opened = 0, XML_DOCTYPE_OPEN.search(text)
+    start, opened = 0, _xml_subset_open(text)
     for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
         start = token.end()
         if token.group() == "]":
