@@ -3398,7 +3398,23 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 entities = {}
             elif any(entities.get(name) is not None and "<" in entities[name] for name in used):
                 notes.append(XML_ENTITY_MARKUP)
+            elif any(name in entities and entities[name] is None for name in used):
+                # A used entity past the budget wasn't read, so it may be markup too (Codex on
+                # #33, f028160): fails closed with or without a raw script.
+                notes.append(XML_ENTITY_OVERFLOW)
             budget = [XML_ENTITY_CAP]   # what entity expansion may add, for the whole document
+
+            def xml_attr(value):
+                """An attribute value's readings: as written, HTML-decoded, and, in an XML
+                document, with declared entities expanded, as the XML parser hands it to the
+                handler (Codex security review on #33, f028160). Past the budget it fails closed."""
+                if not (xml_document and entities) or "&" not in value:
+                    return (_html_unescape(value),)
+                try:
+                    return (_html_unescape(value), _html_unescape(_xml_expand(value, entities, budget)))
+                except _XmlEntityOverflow:
+                    notes.append(XML_ENTITY_OVERFLOW)
+                    return (_html_unescape(value),)
             for script, foreign in scripts:
                 kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                              if attr.group(1).lower() == "type"), None)
@@ -3449,13 +3465,21 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # short there and hide the handlers after it.
                 # Script and style contents are raw text, not markup: a tag spelled inside a string
                 # there is no element (Codex on #33, 037662d); the bodies themselves are scanned as code.
-                for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
-                    for attr in HTML_ATTR.finditer(tag.group(1)):
-                        if HANDLER_NAME.match(attr.group(1)):
-                            bodies.append(tuple(_html_unescape(v) for v in attr.groups()[1:] if v))
-                        elif attr.group(1).lower() in JS_URL_ATTRS and (
-                                payload := _javascript_url(next((v for v in attr.groups()[1:] if v), ""))):
-                            bodies.append(payload)
+                # In an XML document the DOCTYPE's ATTLIST defaults are attributes too: a default
+                # handler runs on every element of that type with no tag showing it (f028160).
+                tags = [[(a.group(1), next((v for v in a.groups()[1:] if v), "")) for a in HTML_ATTR.finditer(tag.group(1))]
+                        for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea))]
+                if xml_document:
+                    tags.append(_xml_attlist_defaults(text))
+                for tag_attrs in tags:
+                    for attr_name, value in tag_attrs:
+                        if HANDLER_NAME.match(attr_name):
+                            if value:
+                                bodies.append(xml_attr(value))
+                        elif attr_name.lower() in JS_URL_ATTRS:
+                            for reading in dict.fromkeys((value,) + xml_attr(value) if xml_document else (value,)):
+                                if (payload := _javascript_url(reading)):
+                                    bodies.append(payload)
             # Template expressions run when the component renders, not only in handlers (Codex on #33,
             # a99e25f), but only in a framework's own files: in plain HTML or SVG "{fetch(u)}" is text
             # (Codex on #33, e1f58f6). Read: every {...} outside <script>, <style> and HTML comments
@@ -3706,6 +3730,30 @@ def _xml_entities(text):
             if not waiting[user]:
                 ready.append(user)
     return expanded
+
+
+XML_ATTLIST = re.compile(r"(?s)<!ATTLIST\s+[^\s>]+(.*)>")
+XML_ATTDEF = re.compile(r"""\s+([^\s"'>()|]+)\s+(?:NOTATION\s*)?(?:\([^)]*\)|[A-Za-z]+)\s+(?:#REQUIRED|#IMPLIED|(?:#FIXED\s+)?(?:"([^"]*)"|'([^']*)'))""")
+
+
+def _xml_attlist_defaults(text):
+    """The (attribute, default value) pairs the DOCTYPE's internal subset declares in ATTLIST
+    declarations (<!ATTLIST svg onload CDATA "fetch(u)">), which an XML parser gives every element
+    of that type, #FIXED ones included (Codex security review on #33, f028160). Character
+    references are decoded, as the parser does; entity references are left for the caller. A
+    declaration inside a DTD comment or processing instruction is none. An attribute with no
+    default (#REQUIRED, #IMPLIED) gives nothing."""
+    found = []
+    opened = XML_DOCTYPE_OPEN.search(text)
+    for token in XML_SUBSET_TOKEN.finditer(text, opened.end()) if opened else ():
+        if token.group() == "]":
+            break
+        if (m := XML_ATTLIST.fullmatch(token.group())):
+            for d in XML_ATTDEF.finditer(m.group(1)):
+                value = d.group(2) if d.group(2) is not None else d.group(3)
+                if value is not None:
+                    found.append((d.group(1), _xml_char_refs(value)))
+    return found
 
 
 def _xml_content_refs(text):
