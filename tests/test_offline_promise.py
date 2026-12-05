@@ -1193,6 +1193,49 @@ class OfflinePromise(unittest.TestCase):
         for stale in ("src/i.svg", "src/a.js", "src/i.html"):
             (self.repo / stale).unlink(missing_ok=True)
 
+    def test_decoded_bodies_xml_attribute_names_and_merged_attribute_urls(self):
+        # Codex on #33 (93e9341), six findings:
+        # - code and security: a data: import inside a decoded script source or a decoded handler
+        #   (import('d&#97;ta:...')) runs, so data: imports are read in every decoded body too;
+        # - code: an ATTLIST default href on <script> is the script's source;
+        # - security: JS doesn't HTML-decode a module specifier (&quot; stays text), so the
+        #   specifier is read as written as well as decoded;
+        # - security: XML attribute names are case-sensitive, so <script TYPE="text/plain"> in an
+        #   .svg file has no type and runs;
+        # - security: an entity-expanded or ATTLIST-defaulted href is loaded like a written one.
+        svg = '<svg xmlns="http://www.w3.org/2000/svg">'
+        for rel, source, why in [
+                ("src/i.html", "<script type=\"module\" src=\"data:text/javascript,%69mport('data:text/javascript;base64,ZmV0Y2godSk=')\"></script>", "fetch"),
+                ("src/i.html", "<body onload=\"import('d&#97;ta:text/javascript,fetch(1)')\"></body>", "fetch"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ATTLIST script href CDATA "data:text/javascript,fetch(\'/api/leak\')">]>' + svg + '<script/></svg>', "fetch"),
+                ("src/a.js", "import \"data:text/javascript,const%20quot=0;0%20&quot;%20fetch('u')\";", "fetch"),
+                ("src/i.svg", svg + '<script TYPE="text/plain">fetch(u)</script></svg>', "fetch"),
+                ("src/i.svg", svg + '<script TYPE="text/plain" href="data:text/javascript,fetch(u)"/></svg>', "fetch"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY u "https://evil.example/pixel">]>' + svg + '<image href="&u;"/></svg>', "evil.example"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ATTLIST image href CDATA "https://evil.example/pixel">]>' + svg + '<image/></svg>', "evil.example")]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.svg", "src/a.js", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", why)
+        # Clean decoys: HTML folds attribute names, so TYPE="text/plain" is a data block there;
+        # a lowercase data-block type in SVG; a data: module with an entity-like string and no
+        # call; an entity or default spelling a local path; a decoded handler importing a local
+        # module; an ATTLIST default script source that makes no call.
+        for rel, source in [
+                ("src/i.html", '<script TYPE="text/plain">fetch(u)</script>'),
+                ("src/i.svg", svg + '<script type="text/plain">fetch(u)</script></svg>'),
+                ("src/a.js", "import 'data:text/javascript,const%20a%20=%20%22&amp;%22';"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY u "img/a.png">]>' + svg + '<image href="&u;"/></svg>'),
+                ("src/i.svg", '<!DOCTYPE svg [<!ATTLIST image href CDATA "img/a.png">]>' + svg + '<image/></svg>'),
+                ("src/i.html", "<body onload=\"import('./m&#46;js')\"></body>"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ATTLIST script href CDATA "data:text/javascript,console.log(1)">]>' + svg + '<script/></svg>')]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.svg", "src/a.js", "src/i.html"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.svg", "src/a.js", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+
     def test_cdata_holds_end_tags_in_svg_scripts(self):
         # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
         # element (and the code after the string) runs on.

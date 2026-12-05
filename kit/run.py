@@ -3335,7 +3335,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             # A classic script's decoded source runs as a classic script, so its top-level
             # this.fetch is the global fetch too (Codex on #33, 0e67e12); a module's is not.
             def script_source(name, value, attrs):
-                if name in ("src", "href", "xlink:href"):
+                if name.lower() in ("src", "href", "xlink:href"):
                     payload = _data_url_document(value, None)
                     if isinstance(payload, list):
                         bodies.append(tuple(payload))
@@ -3352,9 +3352,10 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 if name and not name.group(1) and name.group(2).lower() == "script":
                     # A self-closing SVG <script href="data:..."/> has no body, but its source runs,
                     # unless its type makes it a data block (Codex on #33, aff43fa).
-                    tag_attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
+                    # Names are kept as written: XML's are case-sensitive (script_kinds).
+                    tag_attrs = [(a.group(1), next((v for v in a.groups()[1:] if v is not None), ""))
                                  for a in HTML_ATTR.finditer(m.group(5), name.end())]
-                    sources.append(tag_attrs)
+                    sources.append((m.group(5)[:name.end()].lstrip("<"), tag_attrs))
                 if not (m.group(2) and m.group(3).lower() == "script"):
                     continue
                 # Inside SVG or MathML (and in an .svg file) the parser decodes a script's text:
@@ -3363,13 +3364,13 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 foreign = (inside[-1] if textarea == "html" else not textarea) and not framework
                 script = (SCRIPT_ELEMENT_FOREIGN.match(m.group(2)) if foreign else
                           SCRIPT_ELEMENT.match(m.group(2)) if framework else _html_script(m.group(2)))
-                attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
+                attrs = [(a.group(1), next((v for v in a.groups()[1:] if v is not None), ""))
                          for a in HTML_ATTR.finditer(script.group(1))]
                 # A script's source that is a data: URL runs the URL's payload, whatever the URL's
                 # own MIME type (Codex on #33, 04ccd92): src in HTML, href or xlink:href in SVG. The
                 # element's type still decides: a data block's source never runs (aff43fa).
-                sources.append(attrs)
-                if textarea == "html" and not inside[-1] and any(name == "src" for name, _ in attrs):
+                sources.append((m.group(3), attrs))
+                if textarea == "html" and not inside[-1] and any(name.lower() == "src" for name, _ in attrs):
                     continue
                 scripts.append((script, foreign))
             if framework:
@@ -3428,11 +3429,25 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 """A script's type readings, parameters dropped and case folded: HTML-decoded, and
                 in an XML document also with declared entities expanded, since the parser decides
                 with the expanded value (<script type="&js;">; Codex security review on #33,
-                18bcd39). It runs if any reading is JavaScript."""
-                kind = next((value for name, value in attrs if name == "type"), "")
-                return [k.split(";")[0].strip(" \t\n\f\r").lower() for k in xml_attr(kind)]
-            for attrs in sources:
-                if framework or any(k in JS_TYPES for k in script_kinds(attrs)):
+                18bcd39). It runs if any reading is JavaScript. HTML folds attribute names; XML
+                doesn't, so there TYPE is not the type and an exact-name reading is added too
+                (<script TYPE="text/plain"> runs in an .svg file; Codex security review on #33,
+                93e9341)."""
+                kinds = [next((value for name, value in attrs if name.lower() == "type"), "")]
+                if xml_document:
+                    kinds.append(next((value for name, value in attrs if name == "type"), ""))
+                return [k.split(";")[0].strip(" \t\n\f\r").lower() for kind in dict.fromkeys(kinds) for k in xml_attr(kind)]
+            # In an XML document the DOCTYPE's ATTLIST defaults are attributes too (f028160): a
+            # default href on <script> is its source (Codex on #33, 93e9341). A defaulted type is
+            # one more reading, so a default can only add a way for the script to run.
+            defaults = _xml_attlist_defaults(text) if xml_document else {}
+            def with_defaults(element, attrs):
+                declared = defaults.get(element, {})
+                return attrs + [(name, value) for name, value in declared.items() if all(name != given for given, _ in attrs)]
+            for element, attrs in sources:
+                merged = with_defaults(element, attrs)
+                if framework or any(k in JS_TYPES for k in script_kinds(attrs) + script_kinds(merged)):
+                    attrs = merged
                     for name, value in attrs:
                         # An entity can spell the source URL too (href="&d;"): both readings,
                         # each decoded once by script_source.
@@ -3445,8 +3460,9 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                         for reading in dict.fromkeys(readings):
                             script_source(name, reading, attrs)
             for script, foreign in scripts:
-                kinds = script_kinds([(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
-                                      for a in HTML_ATTR.finditer(script.group(1))])
+                written = [(a.group(1), next((v for v in a.groups()[1:] if v is not None), ""))
+                           for a in HTML_ATTR.finditer(script.group(1))]
+                kinds = script_kinds(written) + script_kinds(with_defaults(re.match(r"<([^\t\n\f\r />]*)", script.group(0)).group(1), written))
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
                 if script.group(2) is not None and (framework or any(k in JS_TYPES for k in kinds)):
                     if foreign:
@@ -3496,16 +3512,29 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # In an XML document the DOCTYPE's ATTLIST defaults are attributes too: a default
                 # handler runs on every element of that type with no tag showing it (f028160).
                 masked = _markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)
-                defaults = _xml_attlist_defaults(text) if xml_document else {}
                 tags = []
                 for tag in (XML_TAG if xml_document else HTML_TAG).finditer(masked):
                     attrs = [(a.group(1), next((v for v in a.groups()[1:] if v), "")) for a in HTML_ATTR.finditer(tag.group(1))]
                     # A default reaches only elements of its type that don't set the attribute
                     # (Codex on #33, e500d58): an explicit onload replaces the declared one.
-                    declared = defaults.get(masked[tag.start() + 1:tag.start(1)], {})
-                    attrs += [(name, value) for name, value in declared.items()
-                              if all(name != given for given, _ in attrs)]
-                    tags.append(attrs)
+                    element = masked[tag.start() + 1:tag.start(1)]
+                    declared = defaults.get(element, {})
+                    added = [(name, value) for name, value in declared.items()
+                             if all(name != given for given, _ in attrs)]
+                    # An entity-expanded or defaulted value is loaded like a written one (<image
+                    # href="&u;"/>; Codex security review on #33, 93e9341): each is written out as
+                    # a tag of its own, as the parser hands it over, and read as markup, so the
+                    # absolute-URL and data: readers see it.
+                    if xml_document:
+                        merged = [(name, readings[-1]) for name, readings in ((n, xml_attr(v)) for n, v in attrs)
+                                  if readings[-1] != readings[0]] + \
+                                 [(name, reading) for name, value in added for reading in dict.fromkeys(xml_attr(value))]
+                        for name, value in merged:
+                            if value:
+                                quoted = value.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+                                notes.extend(_offline_web(f'<{element} {name}="{quoted}"/>', same_origin,
+                                                          True, None, False, depth, False, True))
+                    tags.append(attrs + added)
                 for tag_attrs in tags:
                     for attr_name, value in tag_attrs:
                         if HANDLER_NAME.match(attr_name):
@@ -3579,8 +3608,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         if framework:
             known = set(bodies)
             bodies += [body for body in read(framework) if body not in known]
-        found = list(dict.fromkeys(notes)) + [api for body in bodies for part in ([body] if isinstance(body, str) else body) if part
-                 for api in _offline_script(part, same_origin)]
+        parts = [part for body in bodies for part in ([body] if isinstance(body, str) else body) if part]
+        # A decoded body (a script's data: source, an HTML-decoded handler) can hold a data:
+        # import the raw text doesn't show (import('d&#97;ta:...'); Codex on #33, 93e9341).
+        found = list(dict.fromkeys(notes)) + [api for part in parts for api in _offline_script(part, same_origin)] \
+            + list(dict.fromkeys(api for part in parts for api in _data_imports(part, same_origin, depth)))
     else:
         found = _offline_script(text, same_origin)
         # JSX text isn't JS: its apostrophes (Don't ... it's) would pair up as a string and hide the
@@ -3670,7 +3702,12 @@ def _data_imports(text, same_origin, depth):
         if end < 0 or (quote != "`" and "\n" in value) or (quote == "`" and "${" in value):
             found.append("data: module specifier not readable (fails closed)")
             continue
-        doc = _data_url_document(value, None)
+        # JS doesn't HTML-decode a specifier (&quot; stays text; Codex security review on #33,
+        # 93e9341), but an SVG script's text is decoded first: both readings.
+        docs = [_data_url_document(value, None, html=False)] + \
+               ([_data_url_document(value, None)] if "&" in value else [])
+        doc = next((d for d in docs if isinstance(d, tuple)), None) or \
+            [r for d in docs if isinstance(d, list) for r in d] or None
         if doc is None:
             continue
         if depth >= 3:
@@ -3686,15 +3723,16 @@ def _data_imports(text, same_origin, depth):
 DATA_URL_DOCUMENT_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
 
 
-def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES):
+def _data_url_document(value, types=DATA_URL_DOCUMENT_TYPES, html=True):
     """The document a data: URL attribute value holds, when its type is in types (HTML, XML or
     SVG by default; None for any type, as for a script's source, which runs whatever it holds): the
     value is decoded once, tabs and line breaks dropped and edge spaces and controls stripped as
     the URL parser does, then the body base64- or percent-decoded, returned as a list of
     readings (see the charset note below). None for any other value. A body
     that can't be decoded, or decodes past 2 MB, is returned as a one-item tuple naming the
-    failure, so it fails closed."""
-    url = re.sub(r"[\t\n\r]", "", _html_unescape(value)).strip(URL_STRIP)
+    failure, so it fails closed. With html=False the value is not HTML-decoded first: JS reads a
+    module specifier as written."""
+    url = re.sub(r"[\t\n\r]", "", _html_unescape(value) if html else value).strip(URL_STRIP)
     head = re.match(r"(?i)data:([^,]*),", url)
     if not head:
         return None
