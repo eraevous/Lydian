@@ -2295,6 +2295,10 @@ ABSOLUTE_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)" + IMPORT_GAP + r"
 IMAGE_SET = re.compile(r"(?i)image-set\(")
 
 
+# A data: module specifier (import "data:text/javascript,fetch(u)"; Codex security review on #33,
+# 18bcd39): Node and browsers decode it and run the payload as a module, so it is read by
+# _data_imports. Group 1 is the opening quote.
+DATA_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)" + IMPORT_GAP + r"([\"'`])\s*(?i:data:)")
 ESCAPED_IMPORT = re.compile(r"(?s)(?<![\w.$])(?:import|from)" + IMPORT_GAP +
                             r"(?:\"[^\"\n]*\\|'[^'\n]*\\|`[^`]*\\)")
 
@@ -3011,6 +3015,10 @@ JS_TYPES = {"", "module", "application/ecmascript", "application/javascript", "a
 
 
 HTML_TAG = re.compile(r"<[A-Za-z][^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
+# In an XML document an element name may start with "_", ":" or any non-ASCII letter (<_s:svg>,
+# <é:svg> with the prefix bound to SVG; Codex on #33, 18bcd39), where HTML needs an ASCII letter.
+# Same groups as HTML_TAG. A "<" in XML text must be escaped, so the wider start finds no false tag.
+XML_TAG = re.compile(r"<(?:[^\W\d]|:|[^\x00-\x7f])[^\t\n\f\r />\"']*((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>?")
 HTML_TAG_ANY = re.compile(r"</?[A-Za-z][^\t\n\f\r />\"']*(?:[^>\"']|\"[^\"]*\"|'[^']*')*>?")
 # Any attribute named ":x", "#x" or "v-x" is a directive whose value Vue binds or runs, whatever
 # its argument and modifiers spell: a dynamic argument is an expression (:[key+suffix]; Codex on
@@ -3277,7 +3285,7 @@ def _markup_mask(text, scripts=False, tags=False, bodies=False, rcdata=False, te
     return "".join(out) + text[last:]
 
 
-PREFIXED_RAW_TEXT = re.compile(r"(?i)(</?)([A-Za-z_][\w.-]*:)(script|style)(?=[\t\n\f\r />]|$)")
+PREFIXED_RAW_TEXT = re.compile(r"(?i)(</?)((?:[^\W\d]|[^\x00-\x7f])(?:[\w.-]|[^\x00-\x7f])*:)(script|style)(?=[\t\n\f\r />]|$)")
 
 
 def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, prefixed=True, xml=False):
@@ -3331,13 +3339,14 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     payload = _data_url_document(value, None)
                     if isinstance(payload, list):
                         bodies.append(tuple(payload))
-                        kind = next((v for n, v in attrs if n == "type"), "")
-                        if not framework and _html_unescape(kind).split(";")[0].strip(" \t\n\f\r").lower() != "module" \
+                        if not framework and any(k != "module" for k in script_kinds(attrs)) \
                                 and any(_global_this_fetch(r) for r in payload):
                             notes.append("fetch")
                     elif payload:
                         notes.append(payload[0])
-            inside, scripts = [], []
+            # Script sources are read once the document's entities are known: in an XML document
+            # the type and the URL are what the parser hands over, entities expanded (below).
+            inside, scripts, sources = [], [], []
             for m in _markup_parts(live, textarea, expr, inside):
                 name = m.group(5) and TAG_NAME.match(m.group(5))
                 if name and not name.group(1) and name.group(2).lower() == "script":
@@ -3345,9 +3354,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     # unless its type makes it a data block (Codex on #33, aff43fa).
                     tag_attrs = [(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
                                  for a in HTML_ATTR.finditer(m.group(5), name.end())]
-                    if framework or _script_type_runs(tag_attrs):
-                        for attr_name, value in tag_attrs:
-                            script_source(attr_name, value, tag_attrs)
+                    sources.append(tag_attrs)
                 if not (m.group(2) and m.group(3).lower() == "script"):
                     continue
                 # Inside SVG or MathML (and in an .svg file) the parser decodes a script's text:
@@ -3361,9 +3368,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 # A script's source that is a data: URL runs the URL's payload, whatever the URL's
                 # own MIME type (Codex on #33, 04ccd92): src in HTML, href or xlink:href in SVG. The
                 # element's type still decides: a data block's source never runs (aff43fa).
-                if framework or _script_type_runs(attrs):
-                    for name, value in attrs:
-                        script_source(name, value, attrs)
+                sources.append(attrs)
                 if textarea == "html" and not inside[-1] and any(name == "src" for name, _ in attrs):
                     continue
                 scripts.append((script, foreign))
@@ -3418,12 +3423,32 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 except _XmlEntityOverflow:
                     notes.append(XML_ENTITY_OVERFLOW)
                     return (_html_unescape(value),)
+
+            def script_kinds(attrs):
+                """A script's type readings, parameters dropped and case folded: HTML-decoded, and
+                in an XML document also with declared entities expanded, since the parser decides
+                with the expanded value (<script type="&js;">; Codex security review on #33,
+                18bcd39). It runs if any reading is JavaScript."""
+                kind = next((value for name, value in attrs if name == "type"), "")
+                return [k.split(";")[0].strip(" \t\n\f\r").lower() for k in xml_attr(kind)]
+            for attrs in sources:
+                if framework or any(k in JS_TYPES for k in script_kinds(attrs)):
+                    for name, value in attrs:
+                        # An entity can spell the source URL too (href="&d;"): both readings,
+                        # each decoded once by script_source.
+                        readings = [value]
+                        if xml_document and entities and "&" in value:
+                            try:
+                                readings.append(_xml_expand(value, entities, budget))
+                            except _XmlEntityOverflow:
+                                notes.append(XML_ENTITY_OVERFLOW)
+                        for reading in dict.fromkeys(readings):
+                            script_source(name, reading, attrs)
             for script, foreign in scripts:
-                kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
-                             if attr.group(1).lower() == "type"), None)
-                kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
+                kinds = script_kinds([(a.group(1).lower(), next((v for v in a.groups()[1:] if v is not None), ""))
+                                      for a in HTML_ATTR.finditer(script.group(1))])
                 # Svelte and Vue compile every <script> block in a component, whatever its type.
-                if script.group(2) is not None and (framework or kind.split(";")[0].strip(" \t\n\f\r").lower() in JS_TYPES):
+                if script.group(2) is not None and (framework or any(k in JS_TYPES for k in kinds)):
                     if foreign:
                         try:
                             parsed = _xml_text(script.group(2), entities, budget)
@@ -3434,7 +3459,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     # In a classic script, top-level "this" is the global object, so this.fetch is
                     # the global fetch (Codex on #33, 7d69bf1); a module's top-level this is
                     # undefined, and inside a function or class it is something else.
-                    if not framework and kind.split(";")[0].strip(" \t\n\f\r").lower() != "module" and \
+                    if not framework and any(k != "module" for k in kinds) and \
                             any(_global_this_fetch(b) for b in ([script.group(2), parsed] if foreign else [script.group(2)])):
                         notes.append("fetch")
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
@@ -3473,7 +3498,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 masked = _markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)
                 defaults = _xml_attlist_defaults(text) if xml_document else {}
                 tags = []
-                for tag in HTML_TAG.finditer(masked):
+                for tag in (XML_TAG if xml_document else HTML_TAG).finditer(masked):
                     attrs = [(a.group(1), next((v for v in a.groups()[1:] if v), "")) for a in HTML_ATTR.finditer(tag.group(1))]
                     # A default reaches only elements of its type that don't set the attribute
                     # (Codex on #33, e500d58): an explicit onload replaces the declared one.
@@ -3589,7 +3614,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         found += _meta_refresh_urls(text, plain, textarea) + _import_map_urls(text, textarea)
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
         # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
-        for tag in HTML_TAG.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
+        tag_pattern = XML_TAG if framework is None and not plain else HTML_TAG
+        for tag in tag_pattern.finditer(_markup_mask(text, bodies=True, rcdata=plain, textarea=textarea)):
             for attr in HTML_ATTR.finditer(tag.group(1)):
                 # A data: URL holding an HTML, XML or SVG document (<iframe src>, <object data>,
                 # <embed src>) is loaded and run like srcdoc (Codex security review on #33,
@@ -3599,7 +3625,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                 value = next((v for v in attr.groups()[1:] if v is not None), None)
                 # An element that loads its URL as an image or a stylesheet never runs the
                 # document's scripts (Codex on #33, 522f728).
-                loads = not (TAG_NAME.match(tag.group(0)).group(2).lower().split(":")[-1] in IMAGE_ELEMENTS
+                loads = not (re.match(r"<([^\t\n\f\r />\"']*)", tag.group(0)).group(1).lower().split(":")[-1] in IMAGE_ELEMENTS
                              and attr.group(1).lower() in ("src", "href", "xlink:href"))
                 doc = (_data_url_document(value) if value and loads and attr.group(1).lower() in JS_URL_ATTRS
                        else None)
@@ -3625,7 +3651,36 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                         found += _offline_web(doc, same_origin, True, None, False, depth + 1)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
-    return found + _absolute_urls(text)
+    return found + _absolute_urls(text) + _data_imports(text, same_origin, depth)
+
+
+def _data_imports(text, same_origin, depth):
+    """Findings in the modules that data: import specifiers hold (import "data:text/javascript,...",
+    import('data:...;base64,...'), export ... from "data:..."; Codex security review on #33,
+    18bcd39). Each payload is decoded as a script's data: source is (_data_url_document, any MIME
+    type) and read as a module of its own, three levels deep at most. Read from the raw text, as
+    absolute URLs are, so a commented-out one counts too. A specifier with no closing quote, a line
+    break in a quoted one, or an interpolated template can't be read and fails closed; a backslash
+    escape already fails closed as ESCAPED_IMPORT."""
+    found = []
+    for m in DATA_IMPORT.finditer(text):
+        quote = m.group(1)
+        end = text.find(quote, m.end())
+        value = text[m.end(1):end]
+        if end < 0 or (quote != "`" and "\n" in value) or (quote == "`" and "${" in value):
+            found.append("data: module specifier not readable (fails closed)")
+            continue
+        doc = _data_url_document(value, None)
+        if doc is None:
+            continue
+        if depth >= 3:
+            found.append("data: module nested too deeply to read (fails closed)")
+        elif isinstance(doc, list):
+            for reading in doc:
+                found += _offline_web(reading, same_origin, False, None, False, depth + 1)
+        else:
+            found.append(doc[0])
+    return found
 
 
 DATA_URL_DOCUMENT_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml"}
