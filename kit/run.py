@@ -3441,8 +3441,20 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             # default href on <script> is its source (Codex on #33, 93e9341). A defaulted type is
             # one more reading, so a default can only add a way for the script to run.
             defaults = _xml_attlist_defaults(text) if xml_document else {}
+            def declared_for(element):
+                """The defaults that reach an element. The unprefixed reading renames <s:script>
+                to <script> but not its ATTLIST key, so an unprefixed script or style also takes
+                the defaults declared for any prefixed name with that local part (Codex on #33,
+                2ba3e92). Prefixes aren't resolved, so this can only add."""
+                declared = dict(defaults.get(element, {}))
+                if ":" not in element and element.lower() in ("script", "style"):
+                    for name, attrs in defaults.items():
+                        if name.rpartition(":")[2] == element and name != element:
+                            for attr, value in attrs.items():
+                                declared.setdefault(attr, value)
+                return declared
             def with_defaults(element, attrs):
-                declared = defaults.get(element, {})
+                declared = declared_for(element)
                 return attrs + [(name, value) for name, value in declared.items() if all(name != given for given, _ in attrs)]
             for element, attrs in sources:
                 merged = with_defaults(element, attrs)
@@ -3518,7 +3530,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     # A default reaches only elements of its type that don't set the attribute
                     # (Codex on #33, e500d58): an explicit onload replaces the declared one.
                     element = masked[tag.start() + 1:tag.start(1)]
-                    declared = defaults.get(element, {})
+                    declared = declared_for(element)
                     added = [(name, value) for name, value in declared.items()
                              if all(name != given for given, _ in attrs)]
                     # An entity-expanded or defaulted value is loaded like a written one (<image
@@ -3529,11 +3541,27 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                         merged = [(name, readings[-1]) for name, readings in ((n, xml_attr(v)) for n, v in attrs)
                                   if readings[-1] != readings[0]] + \
                                  [(name, reading) for name, value in added for reading in dict.fromkeys(xml_attr(value))]
+                        def quote(value):
+                            return value.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
                         for name, value in merged:
                             if value:
-                                quoted = value.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
-                                notes.extend(_offline_web(f'<{element} {name}="{quoted}"/>', same_origin,
-                                                          True, None, False, depth, False, True))
+                                notes.extend(_offline_web(f'<{element} {name}="{quote(value)}"/>', same_origin,
+                                                          True, None, False, depth, True, True))
+                        # The merged element is also read whole, its sibling attributes and, for a
+                        # script, its body included: an entity-expanded or defaulted
+                        # type="importmap" makes the body an import map (Codex security review on
+                        # #33, 2ba3e92). The prefixed reading stays on, so <s:script> is a script.
+                        if merged:
+                            whole = {name: xml_attr(value)[-1] for name, value in attrs}
+                            for name, value in added:
+                                whole.setdefault(name, xml_attr(value)[-1])
+                            body = ""
+                            if element.rpartition(":")[2].lower() == "script" and not tag.group(0).endswith("/>"):
+                                close = text.find("</" + element, tag.end())
+                                body = text[tag.end():close if close >= 0 else len(text)] + f"</{element}>"
+                            opened = " ".join(f'{n}="{quote(v)}"' for n, v in whole.items())
+                            notes.extend(_offline_web(f"<{element} {opened}>" + (body or "</" + element + ">"),
+                                                      same_origin, True, None, False, depth, True, True))
                     tags.append(attrs + added)
                 for tag_attrs in tags:
                     for attr_name, value in tag_attrs:
@@ -3613,6 +3641,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         # import the raw text doesn't show (import('d&#97;ta:...'); Codex on #33, 93e9341).
         found = list(dict.fromkeys(notes)) + [api for part in parts for api in _offline_script(part, same_origin)] \
             + list(dict.fromkeys(api for part in parts for api in _data_imports(part, same_origin, depth)))
+        # A decoded body can also name an absolute URL the raw text spells encoded
+        # (src="data:text/javascript,import%28%27https%3A..."; Codex on #33, 2ba3e92): bodies not
+        # found verbatim in the text are read for absolute URLs too.
+        found += list(dict.fromkeys(api for part in dict.fromkeys(parts) if part not in text
+                                    for api in _absolute_urls(part)))
     else:
         found = _offline_script(text, same_origin)
         # JSX text isn't JS: its apostrophes (Don't ... it's) would pair up as a string and hide the
