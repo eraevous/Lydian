@@ -2261,8 +2261,13 @@ URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
 # A framework binding may wrap the value in braces or a second quote (JSX src={'https://x'}, Svelte
 # src={"https://x"}, Vue :src="'https://x'"; fresh-context review, HO-LYD-20261202-4P34).
+# Parentheses and comments are no-op JS around a literal (src={('https://x')}, :src="('https://x')",
+# x.src = /* c */ 'https://x'; Codex security review on #33, 0eee51f): that branch needs a quote, so an
+# unquoted HTML value starting "(" stays a relative path.
+_LITERAL_GAP = r"(?:\s|\(|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029])*"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
-                           r"\s*=\s*\{?\s*(?:\\?[\"'`]\s*){0,2}" + URL_HOST)
+                           r"\s*=(?:\s*(?:\{\s*)?(?:\\?[\"'`]\s*){0,2}|" + _LITERAL_GAP + r"(?:\{" + _LITERAL_GAP
+                           + r")?(?:\\?[\"'`]" + _LITERAL_GAP + r"){1,2})" + URL_HOST)
 # DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
 # in an object literal, new Audio/Image/Worker(...) and importScripts(...) (fresh-context review,
 # HO-LYD-20261202-4P34). A quoted key is the same property, and a global receiver (self.importScripts,
@@ -2271,7 +2276,7 @@ _GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)\s*\??\.\s*)*"
 ABSOLUTE_LOADER = re.compile(r"(?:\bsetAttribute\s*\(\s*[\"'`](?:src|href|action|formaction|poster|data|background|manifest)"
                              r"[\"'`]\s*,|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)\s*:|"
                              r"\bnew\s+" + _GLOBAL_RECEIVER + r"(?:Audio|Image|Worker|SharedWorker)\s*\(|"
-                             r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts\s*\()\s*[\"'`]\s*" + URL_HOST)
+                             r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts\s*\()" + _LITERAL_GAP + r"[\"'`]\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
@@ -2512,7 +2517,7 @@ def _absolute_urls(text, depth=0, budget=None):
     # A data: stylesheet's scheme can be spelled with an HTML reference or a CSS escape
     # (d&#97;ta:, d\61 ta:), which the parser decodes before loading it (Codex on #33, 105f776):
     # its reader takes those decoded views too, with one shared budget.
-    sheets = _data_stylesheets(dict.fromkeys((text, decoded, views[3], views[4])), depth, budget)
+    sheets = _data_stylesheets(dict.fromkeys((text, decoded, views[3], views[4])), depth, budget, raw=text)
     return found + _srcset_urls(text) + _ping_urls(text) + sheets
 
 
@@ -2524,7 +2529,12 @@ DATA_STYLESHEET_CAP = 1 << 20
 DATA_STYLESHEET_OVERFLOW = "data: stylesheets too large to read (fails closed)"
 
 
-def _data_stylesheets(texts, depth=0, budget=None):
+# A value's bounds as the parser sees them, in the raw text: an attribute value or a CSS string or
+# url() after "=", "(" or "@import", quoted or unquoted. Group 1 or 2 is quoted, 3 unquoted.
+RAW_VALUE = re.compile(r"(?i)(?:=|\(|@import)[ \t\n\f\r]*(?:\"([^\"]*)\"|'([^']*)'|([^ \t\n\f\r\"'>()]+))")
+
+
+def _data_stylesheets(texts, depth=0, budget=None, raw=None):
     """Findings in the stylesheets that data:text/css URLs hold (<link rel="stylesheet"
     href="data:text/css,...">, @import url("data:text/css,...")): the browser decodes the URL and
     loads the sheet, so its own url()s and @imports are fetched (Codex security review on #33,
@@ -2541,6 +2551,44 @@ def _data_stylesheets(texts, depth=0, budget=None):
     the read fails closed."""
     budget = {"left": DATA_STYLESHEET_CAP, "seen": set()} if budget is None else budget
     found = []
+
+    def read(value):
+        # False once the budget is spent (the overflow finding is then in found).
+        nonlocal found
+        if ("value", value) in budget["seen"]:
+            return True
+        budget["seen"].add(("value", value))
+        for html_decoded in (False, True):
+            doc = _data_url_document(value, {"text/css", ""}, html=html_decoded)
+            if doc is None:
+                continue
+            if isinstance(doc, tuple):
+                found.append(doc[0])
+            elif depth >= 3:
+                found.append("data: stylesheet nested too deeply to read (fails closed)")
+            else:
+                for reading in doc:
+                    if reading in budget["seen"]:
+                        continue
+                    budget["seen"].add(reading)
+                    budget["left"] -= len(reading)
+                    if budget["left"] < 0:
+                        found.append(DATA_STYLESHEET_OVERFLOW)
+                        return False
+                    found += _absolute_urls(reading, depth + 1, budget)
+        return True
+
+    # An encoded quote (&quot;, \22) inside a value is part of it once decoded, not its end
+    # (Codex security review on #33, 0eee51f): bounds come from the raw text, then the whole
+    # value is decoded, so the decoded views below can't cut it short.
+    for m in RAW_VALUE.finditer(raw or ""):
+        body = next(g for g in m.groups() if g is not None)
+        html = _html_unescape(body)
+        for decoded_value in dict.fromkeys((html, _css_unescape(body), _css_unescape(html))):
+            # Undecoded, the raw text's own reading below already has it.
+            start = DATA_STYLESHEET.search(decoded_value) if decoded_value != body else None
+            if start and not read(decoded_value[start.start():]):
+                return list(dict.fromkeys(found))
     for text in ([texts] if isinstance(texts, str) else texts):
         taken = 0
         for m in DATA_STYLESHEET.finditer(text):
@@ -2559,28 +2607,8 @@ def _data_stylesheets(texts, depth=0, budget=None):
                 end = stop.start() if stop else len(text)
             end = end if end >= 0 else len(text)
             taken = end
-            value = text[m.start():end]
-            if ("value", value) in budget["seen"]:
-                continue
-            budget["seen"].add(("value", value))
-            for html_decoded in (False, True):
-                doc = _data_url_document(value, {"text/css", ""}, html=html_decoded)
-                if doc is None:
-                    continue
-                if isinstance(doc, tuple):
-                    found.append(doc[0])
-                elif depth >= 3:
-                    found.append("data: stylesheet nested too deeply to read (fails closed)")
-                else:
-                    for reading in doc:
-                        if reading in budget["seen"]:
-                            continue
-                        budget["seen"].add(reading)
-                        budget["left"] -= len(reading)
-                        if budget["left"] < 0:
-                            found.append(DATA_STYLESHEET_OVERFLOW)
-                            return list(dict.fromkeys(found))
-                        found += _absolute_urls(reading, depth + 1, budget)
+            if not read(text[m.start():end]):
+                return list(dict.fromkeys(found))
     return list(dict.fromkeys(found))
 
 

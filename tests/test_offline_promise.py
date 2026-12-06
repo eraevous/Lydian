@@ -1380,6 +1380,48 @@ class OfflinePromise(unittest.TestCase):
         self.assertLess(len(found), 50)
         self.assertTrue(any("evil.example" in f or "fails closed" in f for f in found))
 
+    def test_encoded_quotes_in_data_stylesheets_and_grouped_url_literals(self):
+        # Codex security review on #33 (0eee51f), two findings:
+        # - (4816971359) an HTML- or CSS-encoded quote inside an encoded data: stylesheet
+        #   (&quot;, \\22) is decoded into the value, not taken as its end: boundaries come from
+        #   the raw attribute or CSS string, and the whole value is then decoded;
+        # - (4816974214) parentheses and comments are no-op JS syntax around a literal URL
+        #   (src={('https://x')}, new Worker(('https://x'))).
+        enc = "@import%20&quot;https%3A%2F%2Fevil.example/x.css&quot;"
+        for rel, source, why in [
+                ("src/i.html", '<link rel="stylesheet" href="d&#97;ta:text/css,' + enc + '">', "evil.example"),
+                ("src/i.html", "<link rel='stylesheet' href='d&#97;ta:text/css,@import%20&apos;https%3A%2F%2Fevil.example/x.css&apos;'>", "evil.example"),
+                ("src/i.css", '@import url("d\\61 ta:text/css,@import%20\\22https%3A%2F%2Fevil.example/x.css\\22");', "evil.example"),
+                ("src/i.jsx", "export const P = () => <img src={('https://evil.example/pixel')} />;", "evil.example"),
+                ("src/i.jsx", "export const P = () => <img src={/* cdn */ 'https://evil.example/pixel'} />;", "evil.example"),
+                ("src/i.svelte", "<img src={('https://evil.example/pixel')}>", "evil.example"),
+                ("src/i.vue", "<template><img :src=\"('https://evil.example/pixel')\"></template>", "evil.example"),
+                ("src/i.js", "const w = new Worker(('https://evil.example/worker.js'));", "evil.example"),
+                ("src/i.js", "const w = new Worker(/* pinned */ 'https://evil.example/worker.js');", "evil.example"),
+                ("src/i.js", "img.src = ('https://evil.example/pixel');", "evil.example"),
+                ("src/i.js", "el.setAttribute('src', ('https://evil.example/pixel'));", "evil.example"),
+                ("src/i.js", "const o = { src: ('https://evil.example/pixel') };", "evil.example")]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.html", "src/i.css", "src/i.jsx", "src/i.svelte", "src/i.vue", "src/i.js"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", why)
+        for stale in ("src/i.html", "src/i.css", "src/i.jsx", "src/i.svelte", "src/i.vue", "src/i.js"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Clean decoys: an encoded data: stylesheet whose encoded quotes hold a relative URL;
+        # grouped and commented relative URLs in each form.
+        for rel, source in [
+                ("src/i.html", '<link rel="stylesheet" href="d&#97;ta:text/css,@import%20&quot;.%2Fx.css&quot;">'),
+                ("src/i.jsx", "export const P = () => <img src={('./pixel.png')} />;"),
+                ("src/i.vue", "<template><img :src=\"('/pixel.png')\"></template>"),
+                ("src/i.js", "const w = new Worker((/* local */ './worker.js'));"),
+                ("src/i.js", "img.src = ('/pixel.png');")]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.html", "src/i.jsx", "src/i.vue", "src/i.js"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.html", "src/i.jsx", "src/i.vue", "src/i.js"):
+            (self.repo / stale).unlink(missing_ok=True)
+
     def test_cdata_holds_end_tags_in_svg_scripts(self):
         # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
         # element (and the code after the string) runs on.
