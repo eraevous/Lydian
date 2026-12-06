@@ -1320,6 +1320,66 @@ class OfflinePromise(unittest.TestCase):
         for stale in ("src/i.svg", "src/i.html", "src/i.css"):
             (self.repo / stale).unlink(missing_ok=True)
 
+    def test_encoded_data_stylesheets_defaulted_import_maps_and_bounded_stylesheet_scans(self):
+        # Codex on #33 (105f776), six findings in three families:
+        # - code and security (three): a data: stylesheet whose scheme is spelled with an HTML
+        #   reference (d&#97;ta:) or a CSS escape (d\61 ta:) is decoded by the parser and loaded;
+        # - code: an XML script whose type="importmap" comes from an ATTLIST default is an
+        #   import map, read with its entities expanded;
+        # - security (two): the data: stylesheet reader was quadratic (a prefix slice per match)
+        #   and rescanned every suffix at every level (20 adjacent tokens took seconds).
+        payload = "text/css,@import%20url%28https%3A%2F%2Fevil.example%2Fx.css%29"
+        xscript = '<script xmlns="http://www.w3.org/1999/xhtml"'
+        for rel, source, why in [
+                ("src/i.html", '<link rel="stylesheet" href="d&#97;ta:' + payload + '">', "evil.example"),
+                ("src/i.html", '<link rel="stylesheet" href="&#100;ata:' + payload + '">', "evil.example"),
+                ("src/i.css", '@import url("d\\61ta:' + payload + '");', "evil.example"),
+                ("src/i.css", "@import url(d\\61 ta:" + payload + ");", "evil.example"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY u "data:text/javascript,fetch(\'/api/leak\')"><!ATTLIST script type CDATA "importmap">]>'
+                              '<svg xmlns="http://www.w3.org/2000/svg">' + xscript + '>{"imports":{"x":"&u;"}}</script>'
+                              + xscript + ' type="module">import "x";</script></svg>', "fetch"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY u "https://cdn.example/x.js"><!ATTLIST script type CDATA "importmap">]>'
+                              '<svg xmlns="http://www.w3.org/2000/svg">' + xscript + '>{"imports":{"x":"&u;"}}</script></svg>', "cdn.example")]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", why)
+        for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Clean decoys: an encoded data: stylesheet with only relative URLs; a word that only
+        # looks like the scheme once decoded ("metadata:"-style text in CSS content); an ATTLIST
+        # default type that isn't an import map, over a JSON-looking body; a defaulted import map
+        # whose targets are relative.
+        for rel, source in [
+                ("src/i.html", '<link rel="stylesheet" href="d&#97;ta:text/css,a%7Bbackground:url(img%2Fa.png)%7D">'),
+                ("src/i.css", 'a::after{content:"d\\61ta: none"}'),
+                ("src/i.svg", '<!DOCTYPE svg [<!ATTLIST script type CDATA "application/json">]>'
+                              '<svg xmlns="http://www.w3.org/2000/svg">' + xscript + '>{"imports":{"x":"https://cdn.example/x.js"}}</script></svg>'),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY u "./x.js"><!ATTLIST script type CDATA "importmap">]>'
+                              '<svg xmlns="http://www.w3.org/2000/svg">' + xscript + '>{"imports":{"x":"&u;"}}</script></svg>')]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+            (self.repo / stale).unlink(missing_ok=True)
+        # Bounded: many benign data: stylesheets read in linear time (measured as growth, so a
+        # slow runner doesn't fail it), and adjacent tokens neither blow up nor multiply findings.
+        import time
+        def cost(text):
+            start = time.monotonic()
+            kit._absolute_urls(text)
+            return time.monotonic() - start
+        small = cost("data:,a " * 20000)
+        large = cost("data:,a " * 80000)
+        self.assertLess(large, 8 * small + 0.5)
+        self.assertLess(large, 3.0)   # 105f776 took about 7 s here
+        start = time.monotonic()
+        found = kit._absolute_urls("data:text/css," * 30 + "url(https://evil.example/x)")
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertLess(len(found), 50)
+        self.assertTrue(any("evil.example" in f or "fails closed" in f for f in found))
+
     def test_cdata_holds_end_tags_in_svg_scripts(self):
         # Codex on #33 (662611f): in SVG a "</script>" inside CDATA is script text, so the
         # element (and the code after the string) runs on.

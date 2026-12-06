@@ -2465,7 +2465,7 @@ def _css_unescape(text):
                   else m.group(2) if m.group(2) is not None else "", text)
 
 
-def _absolute_urls(text, depth=0):
+def _absolute_urls(text, depth=0, budget=None):
     # The raw spelling, and the text as an HTML parser and a CSS tokenizer would decode it
     # (https&#58;// and https\3a //; Codex security review on #33).
     # Decoders compose (an inline style is HTML-decoded, then CSS-decoded), and a URL parser drops
@@ -2509,42 +2509,79 @@ def _absolute_urls(text, depth=0):
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
-    return found + _srcset_urls(text) + _ping_urls(text) + _data_stylesheets(text, depth)
+    # A data: stylesheet's scheme can be spelled with an HTML reference or a CSS escape
+    # (d&#97;ta:, d\61 ta:), which the parser decodes before loading it (Codex on #33, 105f776):
+    # its reader takes those decoded views too, with one shared budget.
+    sheets = _data_stylesheets(dict.fromkeys((text, decoded, views[3], views[4])), depth, budget)
+    return found + _srcset_urls(text) + _ping_urls(text) + sheets
 
 
 DATA_STYLESHEET = re.compile(r"(?i)data:(?:text/css)?(?:;[^,\"'()\s>]*)?,")
+DATA_STYLESHEET_END = re.compile(r"[ \t\n\f\r>]")
+# All the data: stylesheet text one file's read may decode, every level together (Codex security
+# review on #33, 105f776): past it the read fails closed.
+DATA_STYLESHEET_CAP = 1 << 20
+DATA_STYLESHEET_OVERFLOW = "data: stylesheets too large to read (fails closed)"
 
 
-def _data_stylesheets(text, depth=0):
+def _data_stylesheets(texts, depth=0, budget=None):
     """Findings in the stylesheets that data:text/css URLs hold (<link rel="stylesheet"
     href="data:text/css,...">, @import url("data:text/css,...")): the browser decodes the URL and
     loads the sheet, so its own url()s and @imports are fetched (Codex security review on #33,
     49132c7). A URL with no type ("data:,") counts too, as a quirks-mode page loads it. Read in
-    any context, from the raw text: a value runs to its closing quote, to ")" in an unquoted
+    any context, from each of texts (the raw text and its HTML- and CSS-decoded views, so an
+    encoded scheme counts; 105f776): a value runs to its closing quote, to ")" in an unquoted
     url(), else to whitespace or ">". Each value is decoded as written and HTML-decoded, and read
     with _absolute_urls, three levels deep at most; deeper, or a body that can't be decoded,
-    fails closed. Other data: types are left to their own readers."""
+    fails closed. Other data: types are left to their own readers.
+    Bounded (Codex security review on #33, 105f776): a match inside a value already taken is part
+    of that value's body, read one level down, so it isn't taken again; the character before a
+    match is found without copying the text before it; a value or a decoded reading already read
+    is skipped; and all the readings of one file share DATA_STYLESHEET_CAP characters, past which
+    the read fails closed."""
+    budget = {"left": DATA_STYLESHEET_CAP, "seen": set()} if budget is None else budget
     found = []
-    for m in DATA_STYLESHEET.finditer(text):
-        before = text[:m.start()].rstrip(" \t\n\f\r")[-1:]
-        if before in ("\"", "'"):
-            end = text.find(before, m.end())
-        elif before == "(":
-            end = text.find(")", m.end())
-        else:
-            end = next((i for i in range(m.end(), len(text)) if text[i] in " \t\n\f\r>"), len(text))
-        value = text[m.start():end if end >= 0 else len(text)]
-        for html_decoded in (False, True):
-            doc = _data_url_document(value, {"text/css", ""}, html=html_decoded)
-            if doc is None:
+    for text in ([texts] if isinstance(texts, str) else texts):
+        taken = 0
+        for m in DATA_STYLESHEET.finditer(text):
+            if m.start() < taken:
                 continue
-            if isinstance(doc, tuple):
-                found.append(doc[0])
-            elif depth >= 3:
-                found.append("data: stylesheet nested too deeply to read (fails closed)")
+            i = m.start() - 1
+            while i >= 0 and text[i] in " \t\n\f\r":
+                i -= 1
+            before = text[i] if i >= 0 else ""
+            if before in ("\"", "'"):
+                end = text.find(before, m.end())
+            elif before == "(":
+                end = text.find(")", m.end())
             else:
-                found += [f for reading in doc for f in _absolute_urls(reading, depth + 1)]
-    return found
+                stop = DATA_STYLESHEET_END.search(text, m.end())
+                end = stop.start() if stop else len(text)
+            end = end if end >= 0 else len(text)
+            taken = end
+            value = text[m.start():end]
+            if ("value", value) in budget["seen"]:
+                continue
+            budget["seen"].add(("value", value))
+            for html_decoded in (False, True):
+                doc = _data_url_document(value, {"text/css", ""}, html=html_decoded)
+                if doc is None:
+                    continue
+                if isinstance(doc, tuple):
+                    found.append(doc[0])
+                elif depth >= 3:
+                    found.append("data: stylesheet nested too deeply to read (fails closed)")
+                else:
+                    for reading in doc:
+                        if reading in budget["seen"]:
+                            continue
+                        budget["seen"].add(reading)
+                        budget["left"] -= len(reading)
+                        if budget["left"] < 0:
+                            found.append(DATA_STYLESHEET_OVERFLOW)
+                            return list(dict.fromkeys(found))
+                        found += _absolute_urls(reading, depth + 1, budget)
+    return list(dict.fromkeys(found))
 
 
 def _absolute_urls_raw(text, css, drop_split=False):
@@ -4034,6 +4071,7 @@ def _import_map_urls(text, textarea=True, same_origin=False, depth=0, entities=N
     {"imports":{"x":"&u;"}}; Codex on #33, 49132c7); past the entity budget it fails closed."""
     found = []
     budget = [XML_ENTITY_CAP]
+    defaults = _xml_attlist_defaults(text) if entities is not None else {}
     for part in _markup_parts(text, textarea):
         script = part.group(2) and part.group(3).lower() == "script" and _html_script(part.group(2))
         if not script or script.group(2) is None:
@@ -4043,7 +4081,19 @@ def _import_map_urls(text, textarea=True, same_origin=False, depth=0, entities=N
         kind = next((v for v in kind if v is not None), "") if kind else ""
         bodies, kinds = [script.group(2)], [_html_unescape(kind)]
         if entities is not None:
+            # An XML script with no type of its own (exact name) takes an ATTLIST default, which
+            # can make it an import map (Codex on #33, 105f776). As for running scripts, an
+            # unprefixed script also takes a default declared for a prefixed name with the same
+            # local part, so this can only add.
+            if not any(attr.group(1) == "type" for attr in HTML_ATTR.finditer(script.group(1))):
+                name = part.group(3)
+                defaulted = [attrs["type"] for declared, attrs in defaults.items()
+                             if "type" in attrs and (declared == name or (":" not in name and declared.rpartition(":")[2] == name))]
+            else:
+                defaulted = []
             try:
+                # Defaults already have character references decoded; entities still expand.
+                kinds += defaulted + [_xml_expand(k, entities, budget) for k in defaulted]
                 kinds.append(_html_unescape(_xml_expand(kind, entities, budget)))
                 bodies.append(_xml_text(script.group(2), entities, budget))
             except _XmlEntityOverflow:
