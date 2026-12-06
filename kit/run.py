@@ -2465,7 +2465,7 @@ def _css_unescape(text):
                   else m.group(2) if m.group(2) is not None else "", text)
 
 
-def _absolute_urls(text):
+def _absolute_urls(text, depth=0):
     # The raw spelling, and the text as an HTML parser and a CSS tokenizer would decode it
     # (https&#58;// and https\3a //; Codex security review on #33).
     # Decoders compose (an inline style is HTML-decoded, then CSS-decoded), and a URL parser drops
@@ -2509,7 +2509,42 @@ def _absolute_urls(text):
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
-    return found + _srcset_urls(text) + _ping_urls(text)
+    return found + _srcset_urls(text) + _ping_urls(text) + _data_stylesheets(text, depth)
+
+
+DATA_STYLESHEET = re.compile(r"(?i)data:(?:text/css)?(?:;[^,\"'()\s>]*)?,")
+
+
+def _data_stylesheets(text, depth=0):
+    """Findings in the stylesheets that data:text/css URLs hold (<link rel="stylesheet"
+    href="data:text/css,...">, @import url("data:text/css,...")): the browser decodes the URL and
+    loads the sheet, so its own url()s and @imports are fetched (Codex security review on #33,
+    49132c7). A URL with no type ("data:,") counts too, as a quirks-mode page loads it. Read in
+    any context, from the raw text: a value runs to its closing quote, to ")" in an unquoted
+    url(), else to whitespace or ">". Each value is decoded as written and HTML-decoded, and read
+    with _absolute_urls, three levels deep at most; deeper, or a body that can't be decoded,
+    fails closed. Other data: types are left to their own readers."""
+    found = []
+    for m in DATA_STYLESHEET.finditer(text):
+        before = text[:m.start()].rstrip(" \t\n\f\r")[-1:]
+        if before in ("\"", "'"):
+            end = text.find(before, m.end())
+        elif before == "(":
+            end = text.find(")", m.end())
+        else:
+            end = next((i for i in range(m.end(), len(text)) if text[i] in " \t\n\f\r>"), len(text))
+        value = text[m.start():end if end >= 0 else len(text)]
+        for html_decoded in (False, True):
+            doc = _data_url_document(value, {"text/css", ""}, html=html_decoded)
+            if doc is None:
+                continue
+            if isinstance(doc, tuple):
+                found.append(doc[0])
+            elif depth >= 3:
+                found.append("data: stylesheet nested too deeply to read (fails closed)")
+            else:
+                found += [f for reading in doc for f in _absolute_urls(reading, depth + 1)]
+    return found
 
 
 def _absolute_urls_raw(text, css, drop_split=False):
@@ -3296,6 +3331,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         unprefixed = PREFIXED_RAW_TEXT.sub(lambda m: m.group(1) + m.group(3) + " " * len(m.group(2)), text)
         return list(dict.fromkeys(_offline_web(text, same_origin, markup, framework, jsx, depth, False, xml)
                                   + _offline_web(unprefixed, same_origin, markup, framework, jsx, depth, False, xml)))
+    map_entities = None   # the DOCTYPE's entities, in an XML document (set below)
     # Markup goes through the JS scanner one <script> body at a time: read whole, "</div>" looks
     # like a regex and "https://" like a comment, which hid calls after them (dissent review).
     if markup:
@@ -3676,7 +3712,10 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
     if markup:
         # These readers mask text-only contents as the handler reader does, so an iframe, meta
         # or import map spelled inside a textarea or title makes nothing (Codex on #33, 87efa40).
-        found += _meta_refresh_urls(text, plain, textarea) + _import_map_urls(text, textarea)
+        # In an XML document the import map is read with the DOCTYPE's entities (49132c7).
+        map_entities = (_xml_entities(text) or {}) if framework is None and textarea != "html" else None
+        found += _meta_refresh_urls(text, plain, textarea) + \
+            _import_map_urls(text, textarea, same_origin, depth, map_entities)
         # An iframe's srcdoc is a document of its own, parsed and run (Codex security review on
         # #33, 2367ade): decoded once and read as HTML, three levels deep at most.
         tag_pattern = XML_TAG if framework is None and not plain else HTML_TAG
@@ -3716,7 +3755,19 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                         found += _offline_web(doc, same_origin, True, None, False, depth + 1)
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
-    return found + _absolute_urls(text) + _data_imports(text, same_origin, depth)
+    found += _absolute_urls(text)
+    # In an XML document a <style>'s text, like any text, reaches CSS with the DOCTYPE's entities
+    # expanded (@import "&scheme;&rest;"; Codex security review on #33, 49132c7): the document
+    # is read once more with them expanded, which can only add. Past the budget it fails closed.
+    if markup and map_entities and "&" in text:
+        try:
+            expanded = _xml_expand(text, map_entities, [XML_ENTITY_CAP])
+        except _XmlEntityOverflow:
+            found.append(XML_ENTITY_OVERFLOW)
+        else:
+            if expanded != text:
+                found += _absolute_urls(expanded)
+    return found + _data_imports(text, same_origin, depth)
 
 
 def _data_imports(text, same_origin, depth):
@@ -3969,39 +4020,63 @@ def _xml_text(body, entities=None, budget=None):
     return "".join(out) + _html_unescape(_xml_expand(body[pos:], entities, budget))
 
 
-def _import_map_urls(text, textarea=True):
+def _import_map_urls(text, textarea=True, same_origin=False, depth=0, entities=None):
     """The absolute targets of <script type="importmap"> elements, which point module specifiers
     at URLs the page then loads (Codex on #33, 7bad8a1). The map is read as JSON, so escapes are
     decoded; every string value counts, scoped mappings included. A map that isn't JSON is
     ignored by the browser, but every string literal in it is still read, failing closed. Each
     target is read as the URL parser reads it: tabs and line breaks dropped, edge spaces and
-    controls stripped. Reported like any absolute URL, so an allow line names the host."""
+    controls stripped. Reported like any absolute URL, so an allow line names the host.
+    A data: target is a module the page runs when it imports the specifier (Codex security
+    review on #33, 49132c7): decoded and read as one, three levels deep at most. In an XML
+    document (entities given, {} when none are declared) the type and the body are also read as
+    the parser hands them over, entities expanded and references decoded (<script type="&m;">
+    {"imports":{"x":"&u;"}}; Codex on #33, 49132c7); past the entity budget it fails closed."""
     found = []
+    budget = [XML_ENTITY_CAP]
     for part in _markup_parts(text, textarea):
         script = part.group(2) and part.group(3).lower() == "script" and _html_script(part.group(2))
         if not script or script.group(2) is None:
             continue
         kind = next((attr.groups()[1:] for attr in HTML_ATTR.finditer(script.group(1))
                      if attr.group(1).lower() == "type"), None)
-        kind = _html_unescape(next((v for v in kind if v is not None), "")) if kind else ""
-        if kind.strip(" \t\n\f\r").lower() != "importmap":
+        kind = next((v for v in kind if v is not None), "") if kind else ""
+        bodies, kinds = [script.group(2)], [_html_unescape(kind)]
+        if entities is not None:
+            try:
+                kinds.append(_html_unescape(_xml_expand(kind, entities, budget)))
+                bodies.append(_xml_text(script.group(2), entities, budget))
+            except _XmlEntityOverflow:
+                found.append(XML_ENTITY_OVERFLOW)
+        if all(k.strip(" \t\n\f\r").lower() != "importmap" for k in kinds):
             continue
-        try:
-            values, stack = [], [json.loads(script.group(2))]
-            while stack:
-                item = stack.pop()
-                if isinstance(item, dict):
-                    stack += item.values()
-                elif isinstance(item, list):
-                    stack += item
-                elif isinstance(item, str):
-                    values.append(item)
-        except ValueError:
-            values = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', script.group(2))]
-        for value in values:
-            host = re.match(URL_HOST, re.sub(r"[\t\n\r]", "", value).strip(URL_STRIP))
-            if host:
-                found.append(f"absolute-url {host.group(1).lower()}")
+        for body in dict.fromkeys(bodies):
+            try:
+                values, stack = [], [json.loads(body)]
+                while stack:
+                    item = stack.pop()
+                    if isinstance(item, dict):
+                        stack += item.values()
+                    elif isinstance(item, list):
+                        stack += item
+                    elif isinstance(item, str):
+                        values.append(item)
+            except ValueError:
+                values = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', body)]
+            for value in values:
+                host = re.match(URL_HOST, re.sub(r"[\t\n\r]", "", value).strip(URL_STRIP))
+                if host:
+                    found.append(f"absolute-url {host.group(1).lower()}")
+                doc = _data_url_document(value, None, html=False)
+                if doc is None:
+                    continue
+                if isinstance(doc, tuple):
+                    found.append(doc[0])
+                elif depth >= 3:
+                    found.append("data: module nested too deeply to read (fails closed)")
+                else:
+                    for reading in doc:
+                        found += _offline_web(reading, same_origin, False, None, False, depth + 1)
     return found
 
 

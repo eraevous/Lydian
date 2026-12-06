@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("kit_run_offline", ROOT / "kit/run.py")
@@ -1269,6 +1270,54 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / stale).unlink(missing_ok=True)
                 self.assertEqual(self.clean(rel, source + "\n"), 1)
         for stale in ("src/i.svg", "src/i.html"):
+            (self.repo / stale).unlink(missing_ok=True)
+
+    def test_data_stylesheets_import_map_data_targets_and_xml_expanded_maps_and_styles(self):
+        # Codex on #33 (49132c7), six findings in four families:
+        # - code and security: an import map's body in an XML script is what the parser hands
+        #   over, entities expanded, so a target spelled by an entity (&u;) is absolute;
+        # - security (two): a data:text/css stylesheet (<link href>, CSS @import) is decoded and
+        #   loaded, so its own url()s and @imports are read too;
+        # - security: an import map can point a bare specifier at a data: module, which runs;
+        # - security: in an .svg file a <style>'s text has entities expanded before CSS reads it.
+        svg = '<svg xmlns="http://www.w3.org/2000/svg">'
+        xscript = '<script xmlns="http://www.w3.org/1999/xhtml"'
+        dtd = '<!DOCTYPE svg [<!ENTITY m "importmap"><!ENTITY u "https://cdn.example/x.js">]>'
+        for rel, source, why in [
+                ("src/i.svg", dtd + svg + xscript + ' type="&m;">{"imports":{"x":"&u;"}}</script>' + xscript + ' type="module">import "x";</script></svg>', "cdn.example"),
+                ("src/i.svg", dtd + svg + xscript + ' type="importmap">{"imports":{"x":"&u;"}}</script></svg>', "cdn.example"),
+                ("src/i.html", '<link rel="stylesheet" href="data:text/css,a%7Bbackground:url(https%3A%2F%2Fevil.example%2Fpixel)%7D">', "evil.example"),
+                ("src/i.css", '@import url("data:text/css,@import%20url%28https%3A%2F%2Fevil.example%2Fx.css%29");', "evil.example"),
+                ("src/i.css", "@import 'data:text/css;base64,QGltcG9ydCAiaHR0cHM6Ly9ldmlsLmV4YW1wbGUveC5jc3MiOw==';", "evil.example"),
+                ("src/i.html", '<script type="importmap">{"imports":{"x":"data:text/javascript,fetch%28%27%2Fapi%2Fleak%27%29"}}</script><script type="module">import "x";</script>', "fetch"),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY scheme "https"><!ENTITY rest "://evil.example/x.css">]>' + svg + '<style>@import "&scheme;&rest;";</style></svg>', "evil.example")]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.flags(rel, source + "\n", why)
+        # Deeper than three data: stylesheets fails closed.
+        nested = "a{}"
+        for _ in range(4):
+            nested = "@import url('data:text/css," + urllib.parse.quote(nested, safe="") + "');"
+        for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+            (self.repo / stale).unlink(missing_ok=True)
+        self.flags("src/i.css", nested + "\n", "nested too deeply")
+        # Clean decoys: a data: stylesheet with only relative URLs; an import map pointing at a
+        # data: module that only computes; an entity-spelled relative map target; an SVG style
+        # whose entity spells a colour.
+        for rel, source in [
+                ("src/i.css", '@import url("data:text/css,a%7Bbackground:url(img%2Fa.png)%7D");'),
+                ("src/i.html", '<script type="importmap">{"imports":{"x":"data:text/javascript,export%20default%201"}}</script>'),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY m "importmap"><!ENTITY u "./x.js">]>' + svg + xscript + ' type="&m;">{"imports":{"x":"&u;"}}</script></svg>'),
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY c "red">]>' + svg + '<style>rect{fill:&c;}</style></svg>'),
+                # An Illustrator export spells its namespaces with entities.
+                ("src/i.svg", '<!DOCTYPE svg [<!ENTITY ns_svg "http://www.w3.org/2000/svg"><!ENTITY ns_x "http://ns.adobe.com/Extensibility/1.0/">]>'
+                              '<svg xmlns="&ns_svg;" xmlns:x="&ns_x;"><style>.a{fill:red}</style><rect/></svg>')]:
+            with self.subTest(source=source[:90]):
+                for stale in ("src/i.svg", "src/i.html", "src/i.css"):
+                    (self.repo / stale).unlink(missing_ok=True)
+                self.assertEqual(self.clean(rel, source + "\n"), 1)
+        for stale in ("src/i.svg", "src/i.html", "src/i.css"):
             (self.repo / stale).unlink(missing_ok=True)
 
     def test_cdata_holds_end_tags_in_svg_scripts(self):
