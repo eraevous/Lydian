@@ -2263,11 +2263,12 @@ URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 # src={"https://x"}, Vue :src="'https://x'"; fresh-context review, HO-LYD-20261202-4P34).
 # Parentheses and comments are no-op JS around a literal (src={('https://x')}, :src="('https://x')",
 # x.src = /* c */ 'https://x'; Codex security review on #33, 0eee51f): that branch needs a quote, so an
-# unquoted HTML value starting "(" stays a relative path.
+# unquoted HTML value starting "(" stays a relative path. The gap may only come before a quote: after
+# the last one is the value itself, so href="(https://x)" stays relative (Codex on #33, 058dca3).
 _LITERAL_GAP = r"(?:\s|\(|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029])*"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
                            r"\s*=(?:\s*(?:\{\s*)?(?:\\?[\"'`]\s*){0,2}|" + _LITERAL_GAP + r"(?:\{" + _LITERAL_GAP
-                           + r")?(?:\\?[\"'`]" + _LITERAL_GAP + r"){1,2})" + URL_HOST)
+                           + r")?(?:\\?[\"'`]" + _LITERAL_GAP + r")?\\?[\"'`]\s*)" + URL_HOST)
 # DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
 # in an object literal, new Audio/Image/Worker(...) and importScripts(...) (fresh-context review,
 # HO-LYD-20261202-4P34). A quoted key is the same property, and a global receiver (self.importScripts,
@@ -2532,6 +2533,9 @@ DATA_STYLESHEET_OVERFLOW = "data: stylesheets too large to read (fails closed)"
 # A value's bounds as the parser sees them, in the raw text: an attribute value or a CSS string or
 # url() after "=", "(" or "@import", quoted or unquoted. Group 1 or 2 is quoted, 3 unquoted.
 RAW_VALUE = re.compile(r"(?i)(?:=|\(|@import)[ \t\n\f\r]*(?:\"([^\"]*)\"|'([^']*)'|([^ \t\n\f\r\"'>()]+))")
+# The same as a CSS string, where a backslash escapes the next character: url("a\"b") is one value
+# (Codex on #33, 058dca3). Both readings are taken: in an HTML attribute "\" escapes nothing.
+RAW_CSS_VALUE = re.compile(r"(?i)(?:=|\(|@import)[ \t\n\f\r]*(?:\"((?>(?:[^\"\\]|\\[\s\S])*))\"|'((?>(?:[^'\\]|\\[\s\S])*))')")
 
 
 def _data_stylesheets(texts, depth=0, budget=None, raw=None):
@@ -2581,7 +2585,7 @@ def _data_stylesheets(texts, depth=0, budget=None, raw=None):
     # An encoded quote (&quot;, \22) inside a value is part of it once decoded, not its end
     # (Codex security review on #33, 0eee51f): bounds come from the raw text, then the whole
     # value is decoded, so the decoded views below can't cut it short.
-    for m in RAW_VALUE.finditer(raw or ""):
+    for m in [m for pattern in (RAW_VALUE, RAW_CSS_VALUE) for m in pattern.finditer(raw or "")]:
         body = next(g for g in m.groups() if g is not None)
         html = _html_unescape(body)
         for decoded_value in dict.fromkeys((html, _css_unescape(body), _css_unescape(html))):
@@ -3821,6 +3825,12 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
     # URLs in attributes, CSS (<style>, style="", el.style) and module imports, read from the raw
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     found += _absolute_urls(text)
+    # A JS string's escapes are decoded before its URL is loaded (s.src = '\x68ttps://x'; Codex
+    # security review on #33, 058dca3): a reading with every literal decoded is added.
+    if "\\" in text:
+        unescaped = _js_unescape_literals(text)
+        if unescaped != text:
+            found += [f for f in _absolute_urls(unescaped) if f not in found]
     # In an XML document a <style>'s text, like any text, reaches CSS with the DOCTYPE's entities
     # expanded (@import "&scheme;&rest;"; Codex security review on #33, 49132c7): the document
     # is read once more with them expanded, which can only add. Past the budget it fails closed.
@@ -3833,6 +3843,51 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             if expanded != text:
                 found += _absolute_urls(expanded)
     return found + _data_imports(text, same_origin, depth)
+
+
+# An unterminated literal runs to its line's end (or the text's), so no start is rescanned.
+# Atomic, and a lone backslash at the end counts, so a failed start never backtracks.
+JS_STRING = re.compile(r"\"(?>(?:[^\"\\\n]|\\[\s\S]|\\\Z)*)(\"|$)|'(?>(?:[^'\\\n]|\\[\s\S]|\\\Z)*)('|$)|"
+                       r"`(?>(?:[^`\\]|\\[\s\S]|\\\Z)*)(`|$)", re.M)
+JS_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|u\{([0-9A-Fa-f]{1,6})\}|(\r\n|[\n\r\u2028\u2029])|([\s\S]))")
+JS_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+
+def _js_unescape_literals(text):
+    """The text with each JS string literal's escapes decoded (s.src = '\\x68ttps://x' reads as
+    'https://x'; Codex security review on #33, 058dca3). A decoded quote or backslash keeps its
+    escape, so the literal's bounds stay where they were. Literals are found over the whole text,
+    comments included: a misread only changes this extra reading, which can only add findings."""
+    def literal(m):
+        if not any(m.groups()):
+            return m.group(0)   # unterminated: left as written
+        quote, body = m.group(0)[0], m.group(0)[1:-1]
+        if "\\" not in body:
+            return m.group(0)
+        def one(e):
+            if e.group(4) is not None:
+                return ""   # a line continuation
+            if e.group(5) is not None:
+                c = JS_SIMPLE_ESCAPES.get(e.group(5), e.group(5))
+            else:
+                code = int(e.group(1) or e.group(2) or e.group(3), 16)
+                c = chr(code) if code <= 0x10FFFF else "\ufffd"
+            return e.group(0) if c in (quote, "\\") else c
+        return quote + JS_ESCAPE.sub(one, body) + quote
+    return JS_STRING.sub(literal, text)
+
+
+# A .js file may be loaded as a classic script, where top-level this is the global object, so
+# this.fetch(...) is the global fetch (Codex security review on #33, 058dca3). A file with an
+# import or export statement is a module, and one using require, module.exports or exports. is
+# CommonJS: in both, top-level this is not the global object.
+JS_MODULE_SYNTAX = re.compile(r"(?m)(?:^|[;}])[ \t]*(?:import[ \t]*(?:[\w$*{\"'`]|\.meta)|export\b)|\bimport\.meta\b")
+JS_COMMONJS = re.compile(r"(?<![\w$.])(?:require\s*\(|module\s*\.\s*exports\b|exports\s*\.\s*[\w$])")
+
+
+def _classic_script(text):
+    code = code_only(text, False)
+    return not (JS_MODULE_SYNTAX.search(code) or JS_COMMONJS.search(code))
 
 
 def _data_imports(text, same_origin, depth):
@@ -4349,10 +4404,13 @@ def offline_promise(root, config, policy):
             text = read(path)
             found = _offline_python(text) + _absolute_urls(text)
         elif lower.endswith(OFFLINE_JS_EXT) or lower.endswith(OFFLINE_MARKUP_EXT):
-            found = _offline_web(read(path), same_origin,
+            text = read(path)
+            found = _offline_web(text, same_origin,
                                  lower.endswith(OFFLINE_MARKUP_EXT),
                                  next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None),
                                  lower.endswith((".jsx", ".tsx")), xml=lower.endswith(".svg"))
+            if lower.endswith(".js") and "fetch" not in found and _classic_script(text) and _global_this_fetch(text):
+                found.append("fetch")
         elif lower.endswith(OFFLINE_CSS_EXT):
             text = read(path)
             found = _absolute_urls(text)
