@@ -3751,6 +3751,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         # found verbatim in the text are read for absolute URLs too.
         found += list(dict.fromkeys(api for part in dict.fromkeys(parts) if part not in text
                                     for api in _absolute_urls(part)))
+        # A JS body's string escapes are decoded before a URL in it is loaded (<script>s.src =
+        # '\150ttps://x'</script>; Codex security review on #33, 571bc1a).
+        found += list(dict.fromkeys(api for part in dict.fromkeys(parts) if "\\" in part
+                                    for unescaped in [_js_unescape(part)] if unescaped != part
+                                    for api in _absolute_urls(unescaped) if api not in found))
     else:
         found = _offline_script(text, same_origin)
         # JSX text isn't JS: its apostrophes (Don't ... it's) would pair up as a string and hide the
@@ -3826,9 +3831,11 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
     # text: a commented-out one is flagged too, which an allow line or deleting it fixes.
     found += _absolute_urls(text)
     # A JS string's escapes are decoded before its URL is loaded (s.src = '\x68ttps://x'; Codex
-    # security review on #33, 058dca3): a reading with every literal decoded is added.
-    if "\\" in text:
-        unescaped = _js_unescape_literals(text)
+    # security review on #33, 058dca3): a reading with every escape decoded is added. Only code
+    # takes JS escapes: in markup the JS bodies are decoded (above), never an HTML attribute value
+    # (<a href="\x68ttps://x"> is a relative path; Codex on #33, 571bc1a).
+    if not markup and "\\" in text:
+        unescaped = _js_unescape(text)
         if unescaped != text:
             found += [f for f in _absolute_urls(unescaped) if f not in found]
     # In an XML document a <style>'s text, like any text, reaches CSS with the DOCTYPE's entities
@@ -3845,44 +3852,43 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
     return found + _data_imports(text, same_origin, depth)
 
 
-# An unterminated literal runs to its line's end (or the text's), so no start is rescanned.
-# Atomic, and a lone backslash at the end counts, so a failed start never backtracks.
-JS_STRING = re.compile(r"\"(?>(?:[^\"\\\n]|\\[\s\S]|\\\Z)*)(\"|$)|'(?>(?:[^'\\\n]|\\[\s\S]|\\\Z)*)('|$)|"
-                       r"`(?>(?:[^`\\]|\\[\s\S]|\\\Z)*)(`|$)", re.M)
-JS_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|u\{([0-9A-Fa-f]{1,6})\}|(\r\n|[\n\r\u2028\u2029])|([\s\S]))")
-JS_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+# JS escapes, Annex B legacy octal included (\150 is "h" in a classic script; Codex security
+# review on #33, 571bc1a): \0 to \377, at most two digits after a 4-7.
+JS_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|u\{([0-9A-Fa-f]{1,6})\}|(\r\n|[\n\r\u2028\u2029])"
+                       r"|([0-3][0-7]{0,2}|[4-7][0-7]?)|([\s\S]))")
+JS_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
 
 
-def _js_unescape_literals(text):
-    """The text with each JS string literal's escapes decoded (s.src = '\\x68ttps://x' reads as
-    'https://x'; Codex security review on #33, 058dca3). A decoded quote or backslash keeps its
-    escape, so the literal's bounds stay where they were. Literals are found over the whole text,
-    comments included: a misread only changes this extra reading, which can only add findings."""
-    def literal(m):
-        if not any(m.groups()):
-            return m.group(0)   # unterminated: left as written
-        quote, body = m.group(0)[0], m.group(0)[1:-1]
-        if "\\" not in body:
-            return m.group(0)
-        def one(e):
-            if e.group(4) is not None:
-                return ""   # a line continuation
-            if e.group(5) is not None:
-                c = JS_SIMPLE_ESCAPES.get(e.group(5), e.group(5))
-            else:
-                code = int(e.group(1) or e.group(2) or e.group(3), 16)
-                c = chr(code) if code <= 0x10FFFF else "\ufffd"
-            return e.group(0) if c in (quote, "\\") else c
-        return quote + JS_ESCAPE.sub(one, body) + quote
-    return JS_STRING.sub(literal, text)
+def _js_unescape(text):
+    """The text with every JS escape decoded wherever it stands (s.src = '\\x68ttps://x' reads as
+    'https://x'; Codex security review on #33, 058dca3). Literals aren't looked for: an apostrophe
+    in a comment or a regex paired with a literal's opener and hid its escapes (571bc1a), and a
+    backslash pairs the same way inside a literal or out. A decoded quote or backslash keeps its
+    escape, so every literal's bounds stay where they were. Escapes outside strings (a regex, a
+    comment) are decoded too: this reading can only add findings."""
+    def one(e):
+        if e.group(4) is not None:
+            return ""   # a line continuation
+        if e.group(6) is not None:
+            c = JS_SIMPLE_ESCAPES.get(e.group(6), e.group(6))
+        elif e.group(5) is not None:
+            c = chr(int(e.group(5), 8))
+        else:
+            code = int(e.group(1) or e.group(2) or e.group(3), 16)
+            c = chr(code) if code <= 0x10FFFF else "\ufffd"
+        return e.group(0) if c in "\"'`\\" else c
+    return JS_ESCAPE.sub(one, text)
 
 
 # A .js file may be loaded as a classic script, where top-level this is the global object, so
 # this.fetch(...) is the global fetch (Codex security review on #33, 058dca3). A file with an
 # import or export statement is a module, and one using require, module.exports or exports. is
-# CommonJS: in both, top-level this is not the global object.
-JS_MODULE_SYNTAX = re.compile(r"(?m)(?:^|[;}])[ \t]*(?:import[ \t]*(?:[\w$*{\"'`]|\.meta)|export\b)|\bimport\.meta\b")
-JS_COMMONJS = re.compile(r"(?<![\w$.])(?:require\s*\(|module\s*\.\s*exports\b|exports\s*\.\s*[\w$])")
+# CommonJS: in both, top-level this is not the global object. "import" and "export" must end
+# there (imported() is a call; Codex on #33, 571bc1a), and a bare require( is no evidence: AMD
+# spells it the same in a browser classic script (Codex security review on #33, 571bc1a).
+JS_MODULE_SYNTAX = re.compile(r"(?m)(?:^|[;}])[ \t]*(?:import(?:[ \t]*[*{\"'`]|[ \t]+[\w$]|[ \t]*\.meta)|export(?![\w$]))"
+                              r"|\bimport\.meta\b")
+JS_COMMONJS = re.compile(r"(?<![\w$.])(?:module\s*\.\s*exports\b|exports\s*\.\s*[\w$])")
 
 
 def _classic_script(text):
