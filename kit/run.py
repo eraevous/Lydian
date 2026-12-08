@@ -2442,12 +2442,26 @@ def _offline_python(text):
     return found
 
 
+LITERAL_AT = re.compile(r"(['\"])((?:\\.|(?!\1)[^\\\n])*)\1|`((?:\\.|[^\\`])*)`")
+
+
 def _literal_values(text):
     """Every quoted run in the raw text, from every quote character (overlapping), by the digest
     code_only puts in its place. A misread earlier quote can't hide the real literal: it is among
     the candidates too."""
     by_digest = {}
-    for m in re.finditer(r"(?=(['\"])((?:\\.|(?!\1)[^\\\n])*)\1)|(?=`((?:\\.|[^\\`])*)`)", text):
+    # A quote after an odd run of backslashes is escaped wherever it stands, so it opens no literal:
+    # from each of a run of \' the scan would otherwise go on to the line's end, quadratic in the
+    # line (Codex security review on #33, 3e137f6).
+    for q in re.finditer(r"['\"`]", text):
+        k = q.start()
+        while k and text[k - 1] == "\\":
+            k -= 1
+        if (q.start() - k) % 2:
+            continue
+        m = LITERAL_AT.match(text, q.start())
+        if not m:
+            continue
         value = m.group(2) if m.group(1) else m.group(3)
         value = re.sub(r"\\(['\"`])", r"\1", value)
         by_digest.setdefault(zlib.crc32(value.encode("utf-8", "replace")), set()).add(value)
@@ -2605,7 +2619,10 @@ def _data_stylesheets(texts, depth=0, budget=None, raw=None):
             if before in ("\"", "'"):
                 end = text.find(before, m.end())
             elif before == "(":
-                end = text.find(")", m.end())
+                # In an unquoted url(), "\)" is data, not the end (Codex security review on #33,
+                # 3e137f6): the first unescaped ")" ends it.
+                stop = re.compile(r"(?:\\[\s\S]|[^\\)])*").match(text, m.end())
+                end = stop.end() if stop.end() < len(text) else -1
             else:
                 stop = DATA_STYLESHEET_END.search(text, m.end())
                 end = stop.start() if stop else len(text)
@@ -2925,12 +2942,13 @@ def _previous_significant(text, mask):
     return previous
 
 
-def _jsx_view(text, lexical=False, generic_extends=True, slash=False):
+def _jsx_view(text, lexical=False, generic_extends=True, slash=False, spans=None):
     """The text with JSX text nodes blanked (newlines kept) and everything else as it was: tags,
     attribute values and {...} expressions stay, so the JS scanner reads them as code and strings.
     Each {...} container is a region of its own, searched for JSX in turn, so text nested in one
     ({ok && <p>Don't ... it's</p>}) is blanked too (Codex on #33, 2367ade). A queue of regions,
-    not recursion, so deep nesting can't exhaust the stack."""
+    not recursion, so deep nesting can't exhaust the stack. With spans (a set), the (start, end)
+    of each literal attribute value read, quotes included, is added to it."""
     chars, n = list(text), len(text)
     # With lexical, a "<" inside a comment, string or template literal starts no element (Codex on
     # #33, 66dfd15); callers keep both readings, so neither can hide what the other sees.
@@ -2977,6 +2995,8 @@ def _jsx_view(text, lexical=False, generic_extends=True, slash=False):
                         j = end
                     elif c in "\"'":
                         end = text.find(c, j + 1)
+                        if spans is not None and end >= 0:
+                            spans.add((j, end + 1))
                         j = n if end < 0 else end + 1
                     else:
                         j += 1
@@ -3835,7 +3855,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
     # takes JS escapes: in markup the JS bodies are decoded (above), never an HTML attribute value
     # (<a href="\x68ttps://x"> is a relative path; Codex on #33, 571bc1a).
     if not markup and "\\" in text:
-        unescaped = _js_unescape(text)
+        unescaped = _js_unescape_outside_jsx_attrs(text) if jsx else _js_unescape(text)
         if unescaped != text:
             found += [f for f in _absolute_urls(unescaped) if f not in found]
     # In an XML document a <style>'s text, like any text, reaches CSS with the DOCTYPE's entities
@@ -3857,6 +3877,29 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
 JS_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|u\{([0-9A-Fa-f]{1,6})\}|(\r\n|[\n\r\u2028\u2029])"
                        r"|([0-3][0-7]{0,2}|[4-7][0-7]?)|([\s\S]))")
 JS_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _js_unescape_outside_jsx_attrs(text):
+    """For a .jsx or .tsx file: _js_unescape everywhere but the JSX literal attribute values that
+    both JSX readings (any "<", and only a "<" in code) agree on, which stay as written. A JSX
+    attribute string takes no JS escapes (<a href="\\x68ttps://x"> is a relative path; Codex on
+    #33, 3e137f6), while a JS string holding markup ('<img src="\\x68ttps://x">') is decoded: the
+    reading that starts no element in a string doesn't take it for an attribute. (Doubling their
+    backslashes instead would turn a leading \\ into //, a protocol-relative URL.) Past the JSX
+    budget everything is decoded, so it can only add."""
+    try:
+        first, second = set(), set()
+        _jsx_view(text, spans=first)
+        _jsx_view(text, lexical=True, spans=second)
+    except ValueError:
+        return _js_unescape(text)
+    out, last = [], 0
+    for start, end in sorted(first & second):
+        if start < last:
+            continue
+        out += [_js_unescape(text[last:start]), text[start:end]]
+        last = end
+    return "".join(out) + _js_unescape(text[last:])
 
 
 def _js_unescape(text):
@@ -3886,9 +3929,13 @@ def _js_unescape(text):
 # CommonJS: in both, top-level this is not the global object. "import" and "export" must end
 # there (imported() is a call; Codex on #33, 571bc1a), and a bare require( is no evidence: AMD
 # spells it the same in a browser classic script (Codex security review on #33, 571bc1a).
-JS_MODULE_SYNTAX = re.compile(r"(?m)(?:^|[;}])[ \t]*(?:import(?:[ \t]*[*{\"'`]|[ \t]+[\w$]|[ \t]*\.meta)|export(?![\w$]))"
-                              r"|\bimport\.meta\b")
-JS_COMMONJS = re.compile(r"(?<![\w$.])(?:module\s*\.\s*exports\b|exports\s*\.\s*[\w$])")
+# The keywords end at a JS identifier boundary, not a Python one: a combining mark (U+0301)
+# continues an identifier, so export\u0301ed() is a call (Codex on #33, 3e137f6).
+JS_MODULE_SYNTAX = re.compile(r"(?m)(?:^|[;}])[ \t]*(?:import(?:[ \t]*[*{\"'`]|[ \t]+[\w$]|[ \t]*\.meta(?![" + JS_ID + r"]))"
+                              r"|export(?![" + JS_ID + r"]))"
+                              r"|(?<![" + JS_ID + r".])import\.meta(?![" + JS_ID + r"])")
+JS_COMMONJS = re.compile(r"(?<![" + JS_ID + r".])(?:module\s*\.\s*exports(?![" + JS_ID + r"])"
+                         r"|exports\s*\.\s*[" + JS_ID + r"])")
 
 
 def _classic_script(text):

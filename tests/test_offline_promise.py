@@ -2923,5 +2923,43 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/a.js").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/a.js", source), 1)
 
+    def test_identifier_boundaries_jsx_attr_escapes_css_paren_escapes_and_linear_literals(self):
+        # Codex on #33 (3e137f6): a combining mark continues an identifier, so export\u0301ed() is a
+        # call and the classic-script reading stays (likewise module.exports\u0301).
+        for source in ["function export\u0301ed() {}\nexport\u0301ed();\nthis.fetch('/api/leak');\n",
+                       "var module = {};\nmodule.exports\u0301 = 1;\nthis.fetch('/api/leak');\n"]:
+            with self.subTest(source=source):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", source, "fetch")
+        # Codex security review on #33 (3e137f6): in an unquoted url(), "\)" is data, so the
+        # remote import after it is in the data: stylesheet.
+        self.flags("src/s.css", "@import url(data:text/css,/*\\)*/@import%20url%28https%3A%2F%2Fevil.example%2Fx.css%29);\n",
+                   "evil.example")
+        (self.repo / "src/s.css").unlink()
+        # A JS string holding markup is still decoded in a .jsx file: it is no JSX attribute.
+        self.flags("src/c.jsx", "s.innerHTML = '<img src=\"\\x68ttps://evil.example/p.png\">';\n", "evil.example")
+        (self.repo / "src/c.jsx").unlink()
+        # Clean decoys: a JSX literal attribute takes no JS escapes (Codex on #33, 3e137f6), the
+        # escape-free data: stylesheet with a balanced url(), and real exports.
+        for rel, source in [("src/c.jsx", 'const a = <a href="\\x68ttps://example.com">local</a>;\n'),
+                            ("src/c.tsx", "const a = <a href='\\150ttps://example.com' title={t}>local</a>;\n"),
+                            ("src/s.css", "@import url(data:text/css,p%7Bcolor%3Ared%7D);\n"),
+                            ("src/a.js", "export const x = 1;\nthis.fetch(u);\n")]:
+            with self.subTest(rel=rel, source=source):
+                for old in (self.repo / "src").iterdir():
+                    old.unlink()
+                self.assertEqual(self.clean(rel, source), 1)
+        # Codex security review on #33 (3e137f6): a run of \' in one comment line made the
+        # overlapping literal scan quadratic. Measured as growth, so a slow runner doesn't fail it.
+        import time
+
+        def cost(n):
+            text = "fetch('/api');\n/* " + "\\'" * n + " */\n"
+            start = time.monotonic()
+            kit._literal_values(text)
+            return time.monotonic() - start
+        small, large = cost(4000), cost(16000)
+        self.assertLess(large, 8 * small + 0.5)
+
 if __name__ == "__main__":
     unittest.main()
