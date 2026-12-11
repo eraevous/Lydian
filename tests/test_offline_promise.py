@@ -3017,5 +3017,30 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/a.js").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/a.js", source), 1)
 
+    def test_class_property_key_is_not_a_class_head(self):
+        # Codex security review on #33 (6422c3b): "class" as an object property key ({class: ...})
+        # matched the class-head pattern, so the object after it read as a class body and its
+        # global this.fetch was hidden. A class head is "class", an optional name and an optional
+        # extends clause before its "{".
+        for rel, source in [
+                ("src/a.js", "var x={class:{y:this.fetch('https://evil')}};\n"),
+                ("src/a.js", "var x = { class : 1, y: { z: this.fetch(u) } };\n"),
+                ("src/a.js", "var x = {\n  class\n  :\n  { y: this.fetch(u) }\n};\n"),
+                ("src/i.html", "<script>var x={class:{y:this.fetch('https://evil')}};</script>\n")]:
+            with self.subTest(source=source[:50]):
+                for old in ("src/a.js", "src/i.html"):
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        # Clean decoys: real class heads (named, anonymous, with an extends clause, split across
+        # lines) whose methods read this.fetch, and a method named class.
+        for source in ["var C = class { load() { return this.fetch(u); } };\n",
+                       "class A\n  extends B\n{ load() { return this.fetch(u); } }\n",
+                       "var C = class extends (a ? B : D) { load() { return this.fetch(u); } };\n",
+                       "var o = { class() { return this.fetch(u); } };\n"]:
+            with self.subTest(source=source[:50]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source), 1)
+
 if __name__ == "__main__":
     unittest.main()

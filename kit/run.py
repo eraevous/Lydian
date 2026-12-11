@@ -966,6 +966,12 @@ class _ClassBody:
         return bool(self.depth) and self.key
 
 
+# A class head: "class", an optional name and an optional extends clause, then its "{". A property
+# key ({class: ...}) or a method named class is not one (Codex security review on #33, 6422c3b).
+CLASS_HEAD = re.compile(r"(?<![" + JS_ID + r".])class(?![" + JS_ID + r"])(?:\s+(?!extends(?![" + JS_ID + r"]))[" +
+                        JS_ID + r"\\]+)?(?:\s+extends(?![" + JS_ID + r"])[^;{}]*)?\s*$")
+
+
 def _global_this_fetch(text):
     """Whether a classic script's code reads this.fetch where "this" is the global object: outside
     every function body and every class member but its computed key. A "{" opens a function body
@@ -988,7 +994,7 @@ def _global_this_fetch(text):
             if not before.endswith("=>"):
                 # A heritage may hold braces (class extends (class {}) {}): it is balanced back to
                 # the class head (Codex on #33, 37d1afb).
-                if re.search(r"(?<![" + JS_ID + r".])class(?![" + JS_ID + r"])[^;{}]*$", before[-1024:]) or \
+                if CLASS_HEAD.search(before[-1024:]) or \
                         (_heritage_chain(before) and _class_heritage(before)[0]):
                     kind = "class"
                 elif before.endswith(")"):
