@@ -902,8 +902,14 @@ def _field_ends_at_newline(code, at):
     member starts there (x = y++ / [this.fetch(u)]() {}, x = y / static [k]() {}; Codex on #33,
     a7229af). It answers yes in doubt: a member read too early only makes a computed key of a
     bracket that is really an index, which can flag but never hide a fetch."""
-    before = code[:at].rstrip()
-    after = code[at:].lstrip()
+    # Only the tokens on either side matter: read at most 256 characters past the whitespace
+    # around the break, so each field costs its own length, not the file's (Codex on #33, da2ae25).
+    i, j = at, at
+    while i and code[i - 1].isspace():
+        i -= 1
+    while j < len(code) and code[j].isspace():
+        j += 1
+    before, after = code[max(0, i - 256):i], code[j:j + 256]
     if not before or not after:
         return False
     postfix = re.search(r"[" + JS_ID + r")\]]\s*(?:\+\+|--)$", before)
@@ -947,8 +953,12 @@ class _ClassBody:
                     self.key = self.init = self.params = False   # a method body or static block ended
             elif not self.depth and c == ";":
                 self.key = self.init = self.params = False
-            elif not self.depth and c in "\n\r\u2028\u2029" and self.init and _field_ends_at_newline(code, self.at):
-                self.key = self.init = self.params = False   # an inserted semicolon ends the field
+            elif not self.depth and c in "\n\r\u2028\u2029" and self.init:
+                if _field_ends_at_newline(code, self.at):
+                    self.key = self.init = self.params = False   # an inserted semicolon ends the field
+                # Every break in one run of whitespace gets the same answer: skip the run.
+                while self.at + 1 < pos and code[self.at + 1].isspace():
+                    self.at += 1
             elif not self.depth and c == "=" and code[self.at + 1:self.at + 2] not in ("=", ">") and \
                     code[self.at - 1:self.at] not in ("=", "!", "<", ">"):
                 self.init = True
@@ -964,13 +974,16 @@ def _global_this_fetch(text):
     enclosing this, and any other "{" is a block or object literal, where this is still the global
     object."""
     code, stack = code_only(text, False), []   # entries: (kind, open index, _ClassBody or None)
+    opener = _bracket_openers(code)
     for m in GLOBAL_THIS_FETCH.finditer(code):
         if m.group(0) == "}":
             if stack:
                 stack.pop()
             continue
         if m.group(0) == "{":
-            before = code[max(0, m.start() - 2048):m.start()].rstrip()
+            lo = max(0, m.start() - 2048)
+            before = code[lo:m.start()].rstrip()
+            context = stack[-1][0] if stack else "block"
             kind = "block"
             if not before.endswith("=>"):
                 # A heritage may hold braces (class extends (class {}) {}): it is balanced back to
@@ -979,10 +992,15 @@ def _global_this_fetch(text):
                         (_heritage_chain(before) and _class_heritage(before)[0]):
                     kind = "class"
                 elif before.endswith(")"):
-                    k = _matching_open(before, len(before) - 1, max(0, len(before) - 1024))
-                    word = _trailing_word(before[:k].rstrip()) if k >= 0 else None
-                    if not (word and word.group(0) in ("if", "for", "while", "switch", "catch", "with")):
+                    # The "(" comes from one pass over the whole code, so a head of any length is
+                    # matched (if (<1,100 spaces>true) {; Codex on #33, da2ae25). An unmatched ")"
+                    # reads as a block: in doubt, flag rather than hide.
+                    close = lo + len(before) - 1
+                    k = opener.get(close, -1)
+                    if k >= 0 and _function_head(code, k, close, m.start(), context):
                         kind = "function"
+                elif _object_literal_opens(before, context):
+                    kind = "object"
             stack.append((kind, m.start(), _ClassBody(code, m.start()) if kind == "class" else None))
             continue
         if any(kind == "function" for kind, _, _ in stack):
@@ -992,6 +1010,55 @@ def _global_this_fetch(text):
                for i, (kind, _, body) in enumerate(stack) if kind == "class"):
             return True
     return False
+
+
+def _bracket_openers(code):
+    """For each closing bracket in code, the index of the bracket that opens it, balancing (), []
+    and {} in one forward pass, as _matching_open does backwards."""
+    openers, stack = {}, []
+    for m in re.finditer(r"[()\[\]{}]", code):
+        if m.group(0) in "([{":
+            stack.append(m.start())
+        elif stack:
+            openers[m.start()] = stack.pop()
+    return openers
+
+
+CONTROL_HEAD = ("if", "for", "while", "switch", "catch", "with")
+FUNCTION_KEYWORD_HEAD = re.compile(r"(?<![" + JS_ID + r".])function(?![" + JS_ID + r"])\s*(?:\*\s*)?(?:[" + JS_ID +
+                                   r"]+\s*)?$")
+
+
+def _function_head(code, k, close, brace, context):
+    """Whether the parenthesized group code[k:close + 1], followed by the "{" at code[brace], is a
+    function's parameter list. A control head (if, while, ...) is not. On one line, anything else
+    is (a call can't take a "{" after it there). Across a line break a call can: "setup()", a
+    break, then "{" is a call and a block (Codex on #33, da2ae25). So there, outside a class body
+    or object literal, where it would be a method, only the function keyword makes one."""
+    head = code[max(0, k - 1024):k].rstrip()
+    word = _trailing_word(head)
+    if word and word.group(0) in CONTROL_HEAD:
+        return False
+    if not any(c in code[close + 1:brace] for c in "\n\r\u2028\u2029"):
+        return True
+    return context in ("class", "object") or bool(FUNCTION_KEYWORD_HEAD.search(head, max(0, len(head) - 256)))
+
+
+OBJECT_BEFORE = re.compile(r"(?:[=(\[,?!&|*%^~<>+\-]|(?<![" + JS_ID + r".])(?:return|typeof|void|delete|in|of|new|"
+                           r"yield|await|throw|case)(?![" + JS_ID + r"]))$")
+
+
+def _object_literal_opens(before, context):
+    """Whether a "{" after `before` (the code before it, right-stripped) opens an object literal
+    rather than a block: it follows an operator, "(", "[", "," or an expression keyword, or a ":"
+    inside an object literal (a property's value). An arrow "=>", a "++" or "--", and any other
+    ":" (a label, a case, a ternary) leave a block. In doubt it is a block, which can flag a
+    method's this.fetch but never hide a global one."""
+    if before.endswith(("=>", "++", "--")):
+        return False
+    if before.endswith(":"):
+        return context == "object"
+    return bool(OBJECT_BEFORE.search(before, max(0, len(before) - 16)))
 
 
 HERITAGE_MEMBER = re.compile(r"(?:\?\.|\.)\s*#?[" + JS_ID + r"]+$")
