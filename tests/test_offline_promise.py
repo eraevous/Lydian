@@ -2995,5 +2995,27 @@ class OfflinePromise(unittest.TestCase):
         small, large = cost(1000), cost(4000)
         self.assertLess(large, 8 * small + 0.5)
 
+    def test_for_await_loop_is_a_control_head(self):
+        # Codex code review on #33 (09b4905): the word before "(" in "for await (...) {" is
+        # "await", so the loop body was read as a function body and an arrow's global this hidden.
+        for rel, source in [
+                ("src/a.js", "const load = async () => { for await (const item of items) { this.fetch('/api/items'); } };\n"),
+                ("src/a.js", "async () => {\n  for  await\n  (const x of xs)\n  {\n    this.fetch(u);\n  }\n};\n"),
+                ("src/i.html", "<script>const load = async () => { for await (const item of items) "
+                               "{ this.fetch('/api/items'); } };</script>\n")]:
+            with self.subTest(source=source[:50]):
+                for old in ("src/a.js", "src/i.html"):
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        # Clean decoys: a method named await, an async method holding a for await loop, and a
+        # function expression after a for await loop.
+        for source in ["var o = { await(x) { return this.fetch(x); } };\n",
+                       "class R { async load() { for await (const x of xs) { this.fetch(x); } } }\n",
+                       "async function f() { for await (const x of xs) { g(function (y) { return this.fetch(y); }); } }\n"]:
+            with self.subTest(source=source[:50]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source), 1)
+
 if __name__ == "__main__":
     unittest.main()

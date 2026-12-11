@@ -1037,6 +1037,11 @@ def _function_head(code, k, close, brace, context):
     or object literal, where it would be a method, only the function keyword makes one."""
     head = code[max(0, k - 1024):k].rstrip()
     word = _trailing_word(head)
+    # for await (...) is a loop head too, as _regex_can_start reads it (Codex on #33, 09b4905).
+    if word and word.group(0) == "await":
+        prior = _trailing_word(head[:word.start()].rstrip())
+        if prior and prior.group(0) == "for":
+            word = prior
     if word and word.group(0) in CONTROL_HEAD:
         return False
     if not any(c in code[close + 1:brace] for c in "\n\r\u2028\u2029"):
