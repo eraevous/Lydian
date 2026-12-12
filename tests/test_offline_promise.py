@@ -3218,5 +3218,50 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / old).unlink(missing_ok=True)
                 self.clean(rel, source)
 
+    def test_comments_before_a_slash_in_an_interpolation_are_not_code(self):
+        # Codex review on #33 (d49cb69): a comment's trailing punctuation (// adjustment +) made
+        # the "/" after it look like a regex, which then masked a live sink up to the next "/".
+        paths = ("src/a.js", "src/i.html")
+        sink = "el({__html: '<img src=x onerror=fetch(u)>'})"
+        for rel, source in [
+                ("src/a.js", "const p = `${n // adjustment +\n / root.render(" + sink + ") / 2}`;\n"),
+                ("src/a.js", "const p = `${n /* ( */ / root.render(" + sink + ") / 2}`;\n"),
+                ("src/a.js", "const p = `${n /* = */ / root.render(" + sink + ") / 2}`;\n"),
+                ("src/i.html", "<script>const p = `${n // x,\n / root.render(" + sink + ") / 2}`;</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/a.js", "const doc = `${x // n\n (/{/.source)} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `${f( /* a */ /{/.source)} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `${n /* + */ / 2} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/i.html", "<script>const d = `${x, // y\n /{/.source} __html: '<img onerror=fetch(u)>'`;</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
+    def test_script_tags_inside_html_comments_open_no_script(self):
+        # Codex security review on #33 (984fc98): "<script>" inside an HTML comment was taken as
+        # an element, so a backtick there turned the real script's sink into string text.
+        payload = "'<img src=x onerror=fetch(u)>'"
+        real = "<script>root.render(el({dangerouslySetInnerHTML: {__html: " + payload + "}}));</script>\n"
+        for source in [
+                "<!-- <script>` -->\n" + real,
+                "<!-- <script>' -->\n" + real,
+                "<!-- <script>/* -->\n" + real,
+                "<!--<script>`</script>-->\n" + real]:
+            with self.subTest(source=source[:40]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source, "fetch")
+        for source in [
+                "<!-- <script>root.render(el({__html: " + payload + "}))</script> -->\n<p>hi</p>\n",
+                "<!-- <script> -->\n<p>a</p><script>const d = \"__html: " + payload + "\";</script>\n",
+                "<script>// <!-- <script>`\nconst d = `__html: " + payload + "`;</script>\n"]:
+            with self.subTest(source=source[:40]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.clean("src/i.html", source)
+
 if __name__ == "__main__":
     unittest.main()

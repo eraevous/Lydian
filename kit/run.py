@@ -2969,7 +2969,7 @@ def _js_lexical_mask(text, interpolations=False):
         if depths and c == "/" and text[i + 1:i + 2] not in ("/", "*"):
             # A regex literal in an interpolation holds no braces (/{/, /[}]/; Codex on #33,
             # 984fc98): it runs to the "/" outside a class, ending its line at most.
-            end = _regex_literal_end(text, i, depths[-1][1])
+            end = _regex_literal_end(text, i, depths[-1][1], mask)
             if end < 0:
                 i += 1
                 continue
@@ -3017,15 +3017,21 @@ def _js_lexical_mask(text, interpolations=False):
     return mask
 
 
-def _regex_literal_end(text, i, start):
+def _regex_literal_end(text, i, start, mask=None):
     """Where a regex literal opened by the "/" at i ends (past its closing "/"), or -1 when that
     "/" divides or the literal is unterminated on its line. start is where the expression holding
-    it begins; at most 64 KiB before i is read to decide."""
-    window = text[max(start, i - 1024):i]
+    it begins; at most 64 KiB before i is read to decide. With mask (_js_lexical_mask's, filled up
+    to i), the comments and whitespace just before the "/" are passed over, so the token deciding
+    is code: a comment's punctuation can't make a division a regex (n // x +\n / 2; Codex on #33,
+    d49cb69). Each comment is passed over once, by the "/" right after it."""
+    k = i
+    if mask is not None:
+        while k > start and (mask[k - 1] == 2 or text[k - 1].isspace()):
+            k -= 1
     try:
-        regex = _regex_can_start(window, window=i - 1024 > start)
+        regex = _regex_can_start(text[max(start, k - 1024):k], window=k - 1024 > start)
     except _NeedsMore:
-        regex = _regex_can_start(text[max(start, i - 65536):i])
+        regex = _regex_can_start(text[max(start, k - 65536):k])
     if not regex:
         return -1
     j, n, in_class = i + 1, len(text), False
@@ -4079,7 +4085,9 @@ def _raw_html_active(text, markup):
         masks = [_js_lexical_mask(v, True) for v in views if len(v) == len(text)]
         return lambda m: any(_code_at(mask, text, m.start()) for mask in masks)
     shown = _markup_mask(text)
-    scripts = [(s.start(1), s.end(1), _js_lexical_mask(s.group(1), True)) for s in SCRIPT_BODY.finditer(text)]
+    # Scripts are found in the markup with its comments blanked: a "<script>" inside an HTML
+    # comment opens nothing (Codex security review on #33, 984fc98).
+    scripts = [(s.start(1), s.end(1), _js_lexical_mask(text[s.start(1):s.end(1)], True)) for s in SCRIPT_BODY.finditer(shown)]
     def active(m):
         p = m.start()
         if shown[p] != text[p]:
