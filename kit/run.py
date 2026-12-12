@@ -3957,7 +3957,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             if expanded != text:
                 found += _absolute_urls(expanded)
     if RAW_HTML_SINK.search(text):
-        found += [f for f in _raw_html_literals(text, same_origin, depth) if f not in found]
+        found += [f for f in _raw_html_literals(text, same_origin, depth, markup) if f not in found]
     return found + _data_imports(text, same_origin, depth)
 
 
@@ -3967,7 +3967,14 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
 RAW_HTML_SINK = re.compile(r"(?<![\w$-])(?:v-html\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)|srcDoc\s*=\s*(?:(\"[^\"]*\"|'[^']*')|\{)"
                            r"|dangerouslySetInnerHTML\s*=\s*\{|[\"'`]?__html[\"'`]?\s*:|\{\s*@html\b)")
 JS_STRING_LITERAL = re.compile(r"\"(?:[^\"\\\n]|\\[\s\S])*\"|'(?:[^'\\\n]|\\[\s\S])*'|`(?:[^`\\]|\\[\s\S])*`")
+# A literal or a comment, whichever starts first: a comment's apostrophes and punctuation are not
+# code (Codex on #33, 9a1cfa0). Group 1 is a literal.
+JS_LITERAL_OR_COMMENT = re.compile(r"(" + JS_STRING_LITERAL.pattern + r")|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*")
+SCRIPT_BODY = re.compile(r"(?is)<script(?=[\t\n\f\r />])(?:[^>\"']|\"[^\"]*\"|'[^']*')*>(.*?)(?:</script|$)")
 RAW_HTML_WINDOW = 65536
+# Payload characters read per file: sinks whose expressions run on past each other (no closing
+# bracket) would otherwise be read once per sink. Past it the file fails closed.
+RAW_HTML_BUDGET = 1 << 18
 
 
 def _expression_end(text, start):
@@ -3976,10 +3983,11 @@ def _expression_end(text, start):
     depth, i, end = 0, start, min(len(text), start + RAW_HTML_WINDOW)
     while i < end:
         c = text[i]
-        if c in "\"'`":
-            m = JS_STRING_LITERAL.match(text, i)
-            i = m.end() if m else i + 1
-            continue
+        if c in "\"'`/":
+            m = JS_LITERAL_OR_COMMENT.match(text, i)
+            if m:
+                i = m.end()
+                continue
         if c in "([{":
             depth += 1
         elif c in ")]}":
@@ -3992,12 +4000,48 @@ def _expression_end(text, start):
     return end
 
 
-def _raw_html_literals(text, same_origin, depth):
+def _code_at(mask, text, p):
+    """Whether position p is code: outside every comment and literal, or the opening quote of a
+    quoted key that is the whole literal ('__html': ...)."""
+    return not mask[p] or (text[p] in "\"'`" and (p == 0 or not mask[p - 1])
+                           and text.startswith(text[p] + "__html" + text[p], p))
+
+
+def _raw_html_active(text, markup):
+    """Whether a raw-HTML sink starting at a position is live syntax, not words in a comment or a
+    string (Codex on #33, 9a1cfa0). In JS, outside every comment and literal in one of the readings
+    (the raw text and its two JSX views, so JSX-text apostrophes can't hide a sink). In markup,
+    v-html and {@html} outside HTML comments and scripts, and the JS sinks only in a script's code."""
+    if not markup:
+        views = [text]
+        try:
+            views += [_jsx_view(text), _jsx_view(text, lexical=True)]
+        except ValueError:
+            pass
+        masks = [_js_lexical_mask(v) for v in views if len(v) == len(text)]
+        return lambda m: any(_code_at(mask, text, m.start()) for mask in masks)
+    shown = _markup_mask(text)
+    scripts = [(s.start(1), s.end(1), _js_lexical_mask(s.group(1))) for s in SCRIPT_BODY.finditer(text)]
+    def active(m):
+        p = m.start()
+        if shown[p] != text[p]:
+            return False
+        inside = next(((a, mask) for a, b, mask in scripts if a <= p < b), None)
+        js = m.group(0).lstrip("\"'`").startswith(("srcDoc", "dangerously", "__html"))
+        if inside:
+            return js and _code_at(inside[1], text[inside[0]:], p - inside[0])
+        return not js
+    return active
+
+
+def _raw_html_literals(text, same_origin, depth, markup=False):
     """Findings in the literal markup a raw-HTML binding renders: its string literals, joined in
     order and JS-unescaped, read as an HTML document like an iframe's srcdoc (three levels deep at
     most). Only literals are read; an expression's runtime value is not known here."""
-    found = []
+    found, seen, active, budget = [], set(), _raw_html_active(text, markup), RAW_HTML_BUDGET
     for m in RAW_HTML_SINK.finditer(text):
+        if not active(m):
+            continue
         if m.group(2) is not None:
             doc = _html_unescape(m.group(2)[1:-1])
         else:
@@ -4006,9 +4050,15 @@ def _raw_html_literals(text, same_origin, depth):
                 expr = _html_unescape(value[1:-1] if value[0] in "\"'" else value)
             else:
                 expr = text[m.end():_expression_end(text, m.end())]
-            doc = _js_unescape("".join(s.group(0)[1:-1] for s in JS_STRING_LITERAL.finditer(expr)))
-        if "<" not in doc:
+            doc = _js_unescape("".join(s.group(1)[1:-1] for s in JS_LITERAL_OR_COMMENT.finditer(expr) if s.group(1)))
+        # Each distinct payload is read once: a file repeating one binding costs one reading.
+        if "<" not in doc or doc in seen:
             continue
+        seen.add(doc)
+        budget -= len(doc)
+        if budget < 0:
+            found.append("raw HTML too large to read (fails closed)")
+            break
         if depth >= 3:
             found.append("raw HTML nested too deeply to read (fails closed)")
         else:

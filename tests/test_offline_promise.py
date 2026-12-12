@@ -3130,5 +3130,39 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / old).unlink(missing_ok=True)
                 self.clean(rel, source)
 
+    def test_raw_html_sinks_are_read_only_in_active_syntax_and_past_comments(self):
+        # Codex review on #33 (9a1cfa0): a comment holding punctuation at the start of a sink's
+        # expression ended it before the literal ({@html /* trusted, static */ '<img ...>'}), and a
+        # sink spelled inside a JS comment or string, or an HTML comment, was read as rendered HTML.
+        paths = ("src/c.vue", "src/c.svelte", "src/c.jsx", "src/a.js", "src/i.html")
+        for rel, source in [
+                ("src/c.svelte", "{@html /* trusted, static */ '<img src=x onerror=fetch(u)>'}\n"),
+                ("src/c.svelte", "{@html // it's static\n '<img src=x onerror=fetch(u)>'}\n"),
+                ("src/a.js", "React.createElement('div', {dangerouslySetInnerHTML: {__html: /* a, b */ '<img src=x onerror=fetch(u)>'}});\n"),
+                ("src/c.jsx", "const C = () => <div>Don't <div dangerouslySetInnerHTML={{__html: '<img src=x onerror=fetch(u)>'}} /> it's</div>;\n"),
+                ("src/i.html", "<script>// __html: 'x'\nel({__html: '<img src=x onerror=fetch(u)>'});</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/a.js", "// __html: '<img onerror=fetch(u)>'\n"),
+                ("src/a.js", "/* dangerouslySetInnerHTML={{__html: '<img onerror=fetch(u)>'}} */\n"),
+                ("src/a.js", "const documentation = \"__html: '<img onerror=fetch(u)>'\";\n"),
+                ("src/c.jsx", "const doc = `srcDoc={'<img onerror=fetch(u)>'}`;\n"),
+                ("src/c.vue", "<template><!-- <div v-html=\"'<img onerror=fetch(u)>'\"></div> --><p/></template>\n"),
+                ("src/c.svelte", "<!-- {@html '<img onerror=fetch(u)>'} --><p>x</p>\n"),
+                ("src/i.html", "<script>const d = \"__html: '<img onerror=fetch(u)>'\";</script>\n"),
+                ("src/i.html", "<p>__html: '&lt;img onerror=fetch(u)&gt;'</p>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+        # Sinks whose expressions never close run on past each other; past a per-file budget the
+        # file fails closed rather than reading the rest once per sink.
+        for old in paths:
+            (self.repo / old).unlink(missing_ok=True)
+        self.flags("src/a.js", "__html:'<b>x</b>'\n" * 2000, "raw HTML too large to read")
+
 if __name__ == "__main__":
     unittest.main()
