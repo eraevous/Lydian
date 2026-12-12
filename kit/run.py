@@ -2352,7 +2352,12 @@ ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|bac
 # HO-LYD-20261202-4P34). A quoted key is the same property, and a global receiver (self.importScripts,
 # new window.Worker) the same function (Codex security review on #33, 515de2d).
 _GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)\s*\??\.\s*)*"
-ABSOLUTE_LOADER = re.compile(r"(?:\bsetAttribute\s*\(\s*[\"'`](?:src|href|action|formaction|poster|data|background|manifest)"
+# setAttributeNS(ns, name, url) sets the same attribute, and an SVG <image> loads xlink:href set
+# through the XLink namespace: the namespace is null, a string or a name, and the name may be
+# qualified (Codex security review on #33, 121c3df).
+_SET_ATTRIBUTE = (r"\bsetAttribute(?:NS\s*\(\s*(?:[\"'`][^\"'`\n]*[\"'`]|[\w$.]+)\s*,\s*[\"'`](?:[A-Za-z][\w.-]*:)?"
+                  r"|\s*\(\s*[\"'`])")
+ABSOLUTE_LOADER = re.compile(r"(?:" + _SET_ATTRIBUTE + r"(?:src|href|action|formaction|poster|data|background|manifest)"
                              r"[\"'`]\s*,|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)\s*:|"
                              r"\bnew\s+" + _GLOBAL_RECEIVER + r"(?:Audio|Image|Worker|SharedWorker)\s*\(|"
                              r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts\s*\()" + _LITERAL_GAP + r"[\"'`]\s*" + URL_HOST)

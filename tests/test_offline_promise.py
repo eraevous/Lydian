@@ -3042,5 +3042,33 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/a.js").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/a.js", source), 1)
 
+    def test_set_attribute_ns_given_a_literal_url_fails(self):
+        # Codex security review on #33 (121c3df): setAttributeNS(null, "src", url) creates the same
+        # attribute as setAttribute("src", url), and an SVG <image> loads xlink:href set through the
+        # XLink namespace, but the loader pattern knew only setAttribute. The namespace argument may be
+        # null, a string or a name, and the attribute a qualified name.
+        for rel, source in [
+                ("src/a.js", "s.setAttributeNS(null, 'src', 'https://evil.example/p.js');\n"),
+                ("src/a.js", "img.setAttributeNS('', \"src\", `https://evil.example/i.png`);\n"),
+                ("src/a.js", "i.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', 'https://evil.example/i.png');\n"),
+                ("src/a.js", "i.setAttributeNS(SVG.XLINK_NS,\n  'href',\n  'https://evil.example/i.png');\n"),
+                ("src/a.js", "s.setAttributeNS ( undefined , 'src' , ('https://evil.example/p.js') );\n"),
+                ("src/i.html", "<script>s.setAttributeNS(null, 'src', 'https://evil.example/p.js');</script>\n")]:
+            with self.subTest(source=source[:60]):
+                for old in ("src/a.js", "src/i.html"):
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "absolute-url evil.example")
+        # Clean decoys: a relative URL, an attribute that loads nothing, and a namespace URI that is
+        # only the first argument (the XLink namespace itself is not a load).
+        for source in ["s.setAttributeNS(null, 'src', './lib.js');\n",
+                       "i.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#icon');\n",
+                       "e.setAttributeNS(null, 'title', 'https://example.com/about');\n",
+                       "e.setAttributeNS('http://www.w3.org/2000/svg', 'width', '10');\n",
+                       "var v = e.getAttributeNS(null, 'href');\n"]:
+            with self.subTest(source=source[:60]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source), 1)
+
 if __name__ == "__main__":
     unittest.main()
