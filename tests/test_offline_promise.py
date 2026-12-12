@@ -3070,5 +3070,65 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/a.js").unlink(missing_ok=True)
                 self.assertEqual(self.clean("src/a.js", source), 1)
 
+    def test_set_attribute_arguments_may_hold_comments_and_parentheses(self):
+        # Codex security review on #33 (4a9cc06): JS allows comments and parentheses around each
+        # argument, so setAttributeNS(null /* default */, 'href', url) passed: the pattern took the
+        # namespace only as a bare token followed by whitespace or a comma. The same trivia around the
+        # attribute name of either form hid the call too.
+        for rel, source in [
+                ("src/a.js", "i.setAttributeNS(null /* default */, 'href', 'https://evil.example/i.png');\n"),
+                ("src/a.js", "i.setAttributeNS(null // default\n, 'href', 'https://evil.example/i.png');\n"),
+                ("src/a.js", "i.setAttributeNS((null), 'href', 'https://evil.example/i.png');\n"),
+                ("src/a.js", "i.setAttributeNS(/* ns */ null, /* name */ 'href', 'https://evil.example/i.png');\n"),
+                ("src/a.js", "i.setAttributeNS(null, ('href'), 'https://evil.example/i.png');\n"),
+                ("src/a.js", "s.setAttribute(/* c */ 'src' /* d */, 'https://evil.example/p.js');\n"),
+                ("src/a.js", "s.setAttribute(('src'), 'https://evil.example/p.js');\n"),
+                ("src/i.html", "<script>i.setAttributeNS(null /* d */, 'href', 'https://evil.example/i.png');</script>\n")]:
+            with self.subTest(source=source[:60]):
+                for old in ("src/a.js", "src/i.html"):
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "absolute-url evil.example")
+        # Clean decoys: the same trivia around a relative URL, a fragment, or an attribute that loads
+        # nothing.
+        for source in ["i.setAttributeNS(null /* default */, 'href', './icon.svg');\n",
+                       "i.setAttributeNS((null), ('href'), '#icon');\n",
+                       "e.setAttributeNS(null /* d */, 'title', 'https://example.com/about');\n",
+                       "e.setAttribute(/* c */ 'title' /* d */, 'https://example.com/about');\n"]:
+            with self.subTest(source=source[:60]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source), 1)
+
+    def test_literal_raw_html_payloads_are_read_as_markup(self):
+        # Codex security review on #33 (4a9cc06): v-html, Svelte {@html}, JSX srcDoc and
+        # dangerouslySetInnerHTML render their value as HTML, but a literal value went only through
+        # the JS scanner, which blanks string contents, so <img onerror=fetch(u)> inside it ran unseen.
+        # An iframe's plain-HTML srcdoc was already read as a document; these now are too.
+        paths = ("src/c.vue", "src/c.svelte", "src/c.jsx", "src/a.js")
+        for rel, source in [
+                ("src/c.vue", "<template><div v-html=\"'<img src=x onerror=fetch(u)>'\"></div></template>\n"),
+                ("src/c.vue", "<template><div v-html='`<img src=x onerror=&quot;fetch(u)&quot;>`'></div></template>\n"),
+                ("src/c.svelte", "{@html '<img src=x onerror=fetch(u)>'}\n"),
+                ("src/c.svelte", "<p>{@html \"<script>fetch(u)</\" + \"script>\"}</p>\n"),
+                ("src/c.jsx", "const C = () => <div dangerouslySetInnerHTML={{__html: '<img src=x onerror=fetch(u)>'}} />;\n"),
+                ("src/c.jsx", "const C = () => <iframe srcDoc=\"<img src=x onerror=fetch(u)>\" />;\n"),
+                ("src/c.jsx", "const C = () => <iframe srcDoc={'<img src=x ' + 'onerror=fetch(u)>'} />;\n"),
+                ("src/a.js", "React.createElement('div', {dangerouslySetInnerHTML: {'__html': '<img src=x onerror=\\x66etch(u)>'}});\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        # Clean decoys: inert markup in each sink, a handler-looking string that no sink renders, and
+        # an expression (not a literal) in the sink.
+        for rel, source in [
+                ("src/c.vue", "<template><div v-html=\"'<b>fetch(u) is shown, not run</b>'\"></div></template>\n"),
+                ("src/c.svelte", "{@html '<em>hi</em>'}\n<p>{'<img onerror=fetch(u)>'}</p>\n"),
+                ("src/c.jsx", "const C = () => <div dangerouslySetInnerHTML={{__html: html}} title=\"<img onerror=fetch(u)>\" />;\n"),
+                ("src/c.jsx", "const C = () => <iframe srcDoc=\"<p>offline</p>\" />;\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
 if __name__ == "__main__":
     unittest.main()

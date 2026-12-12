@@ -2355,10 +2355,14 @@ _GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)\s*\??\.\s*)*"
 # setAttributeNS(ns, name, url) sets the same attribute, and an SVG <image> loads xlink:href set
 # through the XLink namespace: the namespace is null, a string or a name, and the name may be
 # qualified (Codex security review on #33, 121c3df).
-_SET_ATTRIBUTE = (r"\bsetAttribute(?:NS\s*\(\s*(?:[\"'`][^\"'`\n]*[\"'`]|[\w$.]+)\s*,\s*[\"'`](?:[A-Za-z][\w.-]*:)?"
-                  r"|\s*\(\s*[\"'`])")
+# Each argument may sit inside parentheses and comments (setAttributeNS(null /* d */, 'href', url),
+# setAttribute(('src'), url); Codex security review on #33, 4a9cc06): before it the literal gap,
+# after it the closing gap, each alternative matching one way only.
+_CLOSE_GAP = r"(?:\s|\)|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r  ]*[\n\r  ])*"
+_SET_ATTRIBUTE = (r"\bsetAttribute(?:NS\s*\(" + _LITERAL_GAP + r"(?:[\"'`][^\"'`\n]*[\"'`]|[\w$.]+)" + _CLOSE_GAP
+                  + r"," + _LITERAL_GAP + r"[\"'`](?:[A-Za-z][\w.-]*:)?|\s*\(" + _LITERAL_GAP + r"[\"'`])")
 ABSOLUTE_LOADER = re.compile(r"(?:" + _SET_ATTRIBUTE + r"(?:src|href|action|formaction|poster|data|background|manifest)"
-                             r"[\"'`]\s*,|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)\s*:|"
+                             r"[\"'`]" + _CLOSE_GAP + r",|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)\s*:|"
                              r"\bnew\s+" + _GLOBAL_RECEIVER + r"(?:Audio|Image|Worker|SharedWorker)\s*\(|"
                              r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts\s*\()" + _LITERAL_GAP + r"[\"'`]\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
@@ -3952,7 +3956,64 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
         else:
             if expanded != text:
                 found += _absolute_urls(expanded)
+    if RAW_HTML_SINK.search(text):
+        found += [f for f in _raw_html_literals(text, same_origin, depth) if f not in found]
     return found + _data_imports(text, same_origin, depth)
+
+
+# Bindings that render their value as HTML: Vue v-html, Svelte {@html}, JSX srcDoc and
+# dangerouslySetInnerHTML's __html (Codex security review on #33, 4a9cc06). Group 1 is v-html's
+# HTML attribute value (entity-encoded JS), group 2 a JSX string attribute (HTML, no JS escapes).
+RAW_HTML_SINK = re.compile(r"(?<![\w$-])(?:v-html\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)|srcDoc\s*=\s*(?:(\"[^\"]*\"|'[^']*')|\{)"
+                           r"|dangerouslySetInnerHTML\s*=\s*\{|[\"'`]?__html[\"'`]?\s*:|\{\s*@html\b)")
+JS_STRING_LITERAL = re.compile(r"\"(?:[^\"\\\n]|\\[\s\S])*\"|'(?:[^'\\\n]|\\[\s\S])*'|`(?:[^`\\]|\\[\s\S])*`")
+RAW_HTML_WINDOW = 65536
+
+
+def _expression_end(text, start):
+    """Where the expression starting at start ends: the first , ; ) ] or } outside strings and
+    brackets, or the end of a bounded window."""
+    depth, i, end = 0, start, min(len(text), start + RAW_HTML_WINDOW)
+    while i < end:
+        c = text[i]
+        if c in "\"'`":
+            m = JS_STRING_LITERAL.match(text, i)
+            i = m.end() if m else i + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if not depth:
+                return i
+            depth -= 1
+        elif c in ",;" and not depth:
+            return i
+        i += 1
+    return end
+
+
+def _raw_html_literals(text, same_origin, depth):
+    """Findings in the literal markup a raw-HTML binding renders: its string literals, joined in
+    order and JS-unescaped, read as an HTML document like an iframe's srcdoc (three levels deep at
+    most). Only literals are read; an expression's runtime value is not known here."""
+    found = []
+    for m in RAW_HTML_SINK.finditer(text):
+        if m.group(2) is not None:
+            doc = _html_unescape(m.group(2)[1:-1])
+        else:
+            if m.group(1) is not None:
+                value = m.group(1)
+                expr = _html_unescape(value[1:-1] if value[0] in "\"'" else value)
+            else:
+                expr = text[m.end():_expression_end(text, m.end())]
+            doc = _js_unescape("".join(s.group(0)[1:-1] for s in JS_STRING_LITERAL.finditer(expr)))
+        if "<" not in doc:
+            continue
+        if depth >= 3:
+            found.append("raw HTML nested too deeply to read (fails closed)")
+        else:
+            found += [f for f in _offline_web(doc, same_origin, True, None, False, depth + 1) if f not in found]
+    return found
 
 
 # JS escapes, Annex B legacy octal included (\150 is "h" in a classic script; Codex security
