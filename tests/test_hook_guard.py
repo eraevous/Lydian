@@ -58,6 +58,34 @@ class HookGuard(unittest.TestCase):
     def test_no_hooks_at_all_passes(self):
         self.assertEqual(self.run_guard()["gate"], "passed")
 
+    def test_unreadable_guarded_json_fails_by_name_without_content(self):
+        # Pins the shared reader (settings_json): each guarded JSON file fails by its own name.
+        for rel in (".mcp.json", ".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json"):
+            for body, why in ((b"{not json SECRET", "is not valid JSON"), (b"\xff\xfe SECRET", "is not valid JSON"),
+                              (b'["SECRET"]', "must be a JSON object")):
+                if rel == ".mcp.json" and why == "must be a JSON object":
+                    continue   # .mcp.json is fingerprinted whole, so any JSON value is read
+                with self.subTest(rel=rel, body=body):
+                    shutil.rmtree(self.repo); self.repo.mkdir()
+                    (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (self.repo / rel).write_bytes(body)
+                    r = self.run_guard()
+                    self.assertEqual(r["gate"], "failed", r)
+                    self.assertEqual(r["modules"][0]["reason"], f"{rel} {why}")
+                    self.assertNotIn("SECRET", json.dumps(r))
+
+    def test_agent_paths_inside_dot_git_are_not_walked(self):
+        # Decoy for walk_checkout: .git is git's own store, not checkout content, so a stray
+        # settings file or .codex folder in it is not a variant path.
+        (self.repo / ".git" / "x" / ".claude").mkdir(parents=True)
+        (self.repo / ".git" / "x" / ".claude" / "settings.json").write_text("{}")
+        (self.repo / ".git" / "x" / ".codex").mkdir()
+        (self.repo / ".git" / "x" / ".codex" / "hooks.json").write_text("{}")
+        self.assertEqual(self.run_guard()["gate"], "passed")
+        # ...while the same folder outside .git fails.
+        shutil.move(str(self.repo / ".git" / "x"), str(self.repo / "x"))
+        self.assertEqual(self.run_guard()["gate"], "failed")
+
     def test_changed_hook_fails_with_fingerprint_not_text(self):
         self.settings(GOOD + " ; echo extra")
         r = self.run_guard()
