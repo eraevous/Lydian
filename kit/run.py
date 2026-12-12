@@ -2956,15 +2956,25 @@ def _js_lexical_mask(text, interpolations=False):
     With interpolations, a template literal's ${...} expressions are code, nested literals and
     braces included; only its text is literal (Codex on #33, 7589741)."""
     mask, i, n = bytearray(len(text)), 0, len(text)
-    depths = []        # with interpolations: brace depth inside each open ${...}, innermost last
+    # With interpolations: for each open ${...}, innermost last, its brace depth and where its
+    # expression starts.
+    depths = []
     while i < n:
         c = text[i]
         kind = 2
-        if depths and c in "{}" and not (c == "}" and depths[-1] == 0):
-            depths[-1] += 1 if c == "{" else -1
+        if depths and c in "{}" and not (c == "}" and depths[-1][0] == 0):
+            depths[-1][0] += 1 if c == "{" else -1
             i += 1
             continue
-        if interpolations and (c == "`" or (c == "}" and depths)):
+        if depths and c == "/" and text[i + 1:i + 2] not in ("/", "*"):
+            # A regex literal in an interpolation holds no braces (/{/, /[}]/; Codex on #33,
+            # 984fc98): it runs to the "/" outside a class, ending its line at most.
+            end = _regex_literal_end(text, i, depths[-1][1])
+            if end < 0:
+                i += 1
+                continue
+            kind = 1
+        elif interpolations and (c == "`" or (c == "}" and depths)):
             # Template text, from its opening backtick or the "}" closing an interpolation, up
             # to the closing backtick or the next "${", which opens an expression read as code.
             if c == "}":
@@ -2978,7 +2988,7 @@ def _js_lexical_mask(text, interpolations=False):
                 end = j + 1
             else:
                 end = j + 2
-                depths.append(0)
+                depths.append([0, end])
         elif text.startswith("//", i):
             end = text.find("\n", i)
             end = n if end < 0 else end
@@ -3005,6 +3015,32 @@ def _js_lexical_mask(text, interpolations=False):
         mask[i:end] = bytes([kind]) * (end - i)
         i = end
     return mask
+
+
+def _regex_literal_end(text, i, start):
+    """Where a regex literal opened by the "/" at i ends (past its closing "/"), or -1 when that
+    "/" divides or the literal is unterminated on its line. start is where the expression holding
+    it begins; at most 64 KiB before i is read to decide."""
+    window = text[max(start, i - 1024):i]
+    try:
+        regex = _regex_can_start(window, window=i - 1024 > start)
+    except _NeedsMore:
+        regex = _regex_can_start(text[max(start, i - 65536):i])
+    if not regex:
+        return -1
+    j, n, in_class = i + 1, len(text), False
+    while j < n and text[j] not in "\n\r\u2028\u2029":
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "[":
+            in_class = True
+        elif text[j] == "]":
+            in_class = False
+        elif text[j] == "/" and not in_class:
+            return j + 1
+        j += 1
+    return -1
 
 
 def _jsx_can_start(text, mask, previous, j, slash=False):

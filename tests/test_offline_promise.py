@@ -3193,5 +3193,30 @@ class OfflinePromise(unittest.TestCase):
                     (self.repo / old).unlink(missing_ok=True)
                 self.clean(rel, source)
 
+    def test_regex_literals_inside_template_interpolations_hold_no_braces(self):
+        # Codex review on #33 (984fc98): a brace inside a regex literal in ${...} (/{/) was
+        # counted, so the real closing "}" left the template text after it read as code.
+        paths = ("src/a.js", "src/i.html")
+        payload = "'<img src=x onerror=fetch(u)>'"
+        for rel, source in [
+                ("src/a.js", "const p = `${/{/.test(s) ? el({__html: " + payload + "}) : ''}`;\n"),
+                ("src/a.js", "const p = `${s.replace(/[}]/g, '')}${el({__html: " + payload + "})}`;\n"),
+                ("src/a.js", "const p = `${a / 2}${el({__html: " + payload + "})}`;\n"),
+                ("src/i.html", "<script>const p = `${/}/.source}${el({__html: " + payload + "})}`;</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/a.js", "const doc = `${/{/.source} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `${s.replace(/[{]/g, '')} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `${/\\{/.source} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `${x(/{/)} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/i.html", "<script>const d = `${/{/.source} __html: '<img onerror=fetch(u)>'`;</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
 if __name__ == "__main__":
     unittest.main()
