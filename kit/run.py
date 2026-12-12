@@ -2950,14 +2950,36 @@ JSX_KEYWORDS = {"return", "default", "yield", "await", "case", "throw", "typeof"
                 "in", "of", "else", "do"}
 
 
-def _js_lexical_mask(text):
+def _js_lexical_mask(text, interpolations=False):
     """For each position, whether it lies in a JS comment, string or template literal (one pass,
-    no backtracking). A quote left open at the end of its line opens nothing, as in the scanner."""
+    no backtracking). A quote left open at the end of its line opens nothing, as in the scanner.
+    With interpolations, a template literal's ${...} expressions are code, nested literals and
+    braces included; only its text is literal (Codex on #33, 7589741)."""
     mask, i, n = bytearray(len(text)), 0, len(text)
+    depths = []        # with interpolations: brace depth inside each open ${...}, innermost last
     while i < n:
         c = text[i]
         kind = 2
-        if text.startswith("//", i):
+        if depths and c in "{}" and not (c == "}" and depths[-1] == 0):
+            depths[-1] += 1 if c == "{" else -1
+            i += 1
+            continue
+        if interpolations and (c == "`" or (c == "}" and depths)):
+            # Template text, from its opening backtick or the "}" closing an interpolation, up
+            # to the closing backtick or the next "${", which opens an expression read as code.
+            if c == "}":
+                depths.pop()
+            kind, j = 1, i + 1
+            while j < n and text[j] != "`" and not text.startswith("${", j):
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                end = n
+            elif text[j] == "`":
+                end = j + 1
+            else:
+                end = j + 2
+                depths.append(0)
+        elif text.startswith("//", i):
             end = text.find("\n", i)
             end = n if end < 0 else end
         elif text.startswith("/*", i):
@@ -4018,10 +4040,10 @@ def _raw_html_active(text, markup):
             views += [_jsx_view(text), _jsx_view(text, lexical=True)]
         except ValueError:
             pass
-        masks = [_js_lexical_mask(v) for v in views if len(v) == len(text)]
+        masks = [_js_lexical_mask(v, True) for v in views if len(v) == len(text)]
         return lambda m: any(_code_at(mask, text, m.start()) for mask in masks)
     shown = _markup_mask(text)
-    scripts = [(s.start(1), s.end(1), _js_lexical_mask(s.group(1))) for s in SCRIPT_BODY.finditer(text)]
+    scripts = [(s.start(1), s.end(1), _js_lexical_mask(s.group(1), True)) for s in SCRIPT_BODY.finditer(text)]
     def active(m):
         p = m.start()
         if shown[p] != text[p]:

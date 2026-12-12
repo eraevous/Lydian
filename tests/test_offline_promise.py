@@ -3164,5 +3164,34 @@ class OfflinePromise(unittest.TestCase):
             (self.repo / old).unlink(missing_ok=True)
         self.flags("src/a.js", "__html:'<b>x</b>'\n" * 2000, "raw HTML too large to read")
 
+    def test_raw_html_sinks_inside_template_interpolations_are_live(self):
+        # Codex review on #33 (7589741): the lexical mask marked a template literal's ${...}
+        # expressions as string content, so a raw-HTML sink inside one was taken for words in a
+        # string and its payload went unread. Template text stays text; ${...} is code.
+        paths = ("src/c.jsx", "src/a.js", "src/i.html")
+        payload = "'<img src=x onerror=fetch(u)>'"
+        for rel, source in [
+                ("src/c.jsx", "const page = `<!doctype html>${renderToStaticMarkup(<div dangerouslySetInnerHTML={{__html: " + payload + "}} />)}`;\n"),
+                ("src/a.js", "const p = `<p>${React.createElement('div', {dangerouslySetInnerHTML: {__html: " + payload + "}})}</p>`;\n"),
+                ("src/a.js", "const p = `${ok ? `<b>${el({__html: " + payload + "})}</b>` : ''}`;\n"),
+                ("src/a.js", "const p = `${f({a: 1}, {b: {}}, {__html: " + payload + "})}`;\n"),
+                ("src/a.js", "const p = `${'}'}${el({__html: " + payload + "})}`;\n"),
+                ("src/i.html", "<script>const p = `${el({__html: " + payload + "})}`;</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/a.js", "const doc = `__html: '<img onerror=fetch(u)>' ${name}`;\n"),
+                ("src/c.jsx", "const doc = `${name} dangerouslySetInnerHTML={{__html: '<img onerror=fetch(u)>'}}`;\n"),
+                ("src/a.js", "const doc = `${'}'} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `${ {a: 1}.a } __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/a.js", "const doc = `\\${x} __html: '<img onerror=fetch(u)>'`;\n"),
+                ("src/i.html", "<script>const d = `${n} __html: '<img onerror=fetch(u)>'`;</script>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
 if __name__ == "__main__":
     unittest.main()
