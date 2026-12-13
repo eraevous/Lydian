@@ -3341,5 +3341,55 @@ class OfflinePromise(unittest.TestCase):
         (self.repo / "src/a.js").unlink(missing_ok=True)
         self.clean("src/a.js", "const p = `${(n, // comment " + sink + "\n 1)}`;\n")
 
+    def test_slash_after_a_call_is_judged_on_code_not_literal_text(self):
+        # Codex on #33 (ea07067): in count('if(') / 2 + '<b>..</b>', the "(" inside the string
+        # matched the call's ")", so "if(" made the division a regex that swallowed the payload.
+        paths = ("src/a.js", "src/a.jsx", "src/v.vue", "src/s.svelte")
+        html = "<b><img src=x onerror=fetch(u)></b>"
+        for rel, source in [
+                ("src/a.js", "el({__html: count('if(') / 2 + '" + html + "'});\n"),
+                ("src/a.js", "el({__html: count(\"while(\") / 2 + '" + html + "'});\n"),
+                ("src/a.js", "el({__html: count(`for(`) / 2 + '" + html + "'});\n"),
+                ("src/a.js", "el({__html: count(/* if( */ n) / 2 + '" + html + "'});\n"),
+                ("src/a.js", "const p = `${count('if(') / 2 + root.render(el({__html: '" + html + "'})) / 1}`;\n"),
+                ("src/a.jsx", "const f = <iframe srcDoc={count('if(') / 2 + '" + html + "'} />;\n"),
+                ("src/v.vue", "<template><div v-html=\"count('if(') / 2 + '" + html + "'\"></div></template>\n"),
+                ("src/s.svelte", "<div>{@html count('if(') / 2 + '" + html + "'}</div>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/a.js", "el({__html: count('if(') / 2 + '<b>text</b>'});\n"),
+                ("src/a.js", "el({__html: g(() => { if (a) /'<img onerror=fetch(u)>'/.test(s) }, '<b>hi</b>')});\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
+    def test_framework_expressions_open_no_script_or_comment_for_raw_html(self):
+        # Codex security review on #33 (ea07067): in Svelte or Vue, {'<script>/*'} is an expression,
+        # but script spans were found without expression mode, so it opened a script whose comment
+        # masked a real script's sink. The same holds for a "<!--" in an expression.
+        payload = "'<img src=x onerror=fetch(u)>'"
+        real = "<script>root.render(el({dangerouslySetInnerHTML: {__html: " + payload + "}}));</script>\n"
+        for rel, source in [
+                ("src/s.svelte", "<p>{'<script>/*'}</p>\n" + real),
+                ("src/s.svelte", "<p>{'<script>`'}</p>\n" + real),
+                ("src/s.svelte", "<p>{'<!--'}</p><div>{@html " + payload + "}</div><p>{'-->'}</p>\n"),
+                ("src/v.vue", "<template><p>{{ '<script>/*' }}</p></template>\n" + real),
+                ("src/v.vue", "<template><p>{{ '<!--' }}</p><div v-html=\"" + payload + "\"></div><p>{{ '-->' }}</p></template>\n")]:
+            with self.subTest(source=source[:60]):
+                for old in ("src/s.svelte", "src/v.vue"):
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/s.svelte", "<!-- <script>root.render(el({__html: " + payload + "}))</script> -->\n<p>hi</p>\n"),
+                ("src/v.vue", "<template><!-- <div v-html=\"" + payload + "\"></div> --><p>hi</p></template>\n")]:
+            with self.subTest(source=source[:60]):
+                for old in ("src/s.svelte", "src/v.vue"):
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
 if __name__ == "__main__":
     unittest.main()

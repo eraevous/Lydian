@@ -3023,6 +3023,20 @@ def _js_lexical_mask(text, interpolations=False):
     return mask
 
 
+LEXICAL_RUN = re.compile(rb"\x01+|\x02+")
+
+
+def _code_view(text, mask, a, b):
+    """text[a:b] with each literal (mask 1) as "x"s and each comment (mask 2) as spaces, the same
+    length: the code a "/" is judged on."""
+    out, last = [], a
+    for run in LEXICAL_RUN.finditer(mask, a, b):
+        out += [text[last:run.start()], ("x" if run.group(0)[0] == 1 else " ") * (run.end() - run.start())]
+        last = run.end()
+    out.append(text[last:b])
+    return "".join(out)
+
+
 def _regex_literal_end(text, i, start, mask=None):
     """Where a regex literal opened by the "/" at i ends (past its closing "/"), or -1 when that
     "/" divides or the literal is unterminated on its line. start is where the expression holding
@@ -3034,10 +3048,15 @@ def _regex_literal_end(text, i, start, mask=None):
     if mask is not None:
         while k > start and (mask[k - 1] == 2 or text[k - 1].isspace()):
             k -= 1
+    def code(a):
+        # With mask, the decision reads code only: each literal is an operand ("x"s) and each
+        # comment blanks, so a "(" in count('if(') can't pair with the call's ")" and make the
+        # "/" after it a regex (Codex on #33, ea07067).
+        return text[a:k] if mask is None else _code_view(text, mask, a, k)
     try:
-        regex = _regex_can_start(text[max(start, k - 1024):k], window=k - 1024 > start)
+        regex = _regex_can_start(code(max(start, k - 1024)), window=k - 1024 > start)
     except _NeedsMore:
-        regex = _regex_can_start(text[max(start, k - 65536):k])
+        regex = _regex_can_start(code(max(start, k - 65536)))
     if not regex:
         return -1
     j, n, in_class = i + 1, len(text), False
@@ -4027,7 +4046,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             if expanded != text:
                 found += _absolute_urls(expanded)
     if RAW_HTML_SINK.search(text):
-        found += [f for f in _raw_html_literals(text, same_origin, depth, markup, textarea if markup else True) if f not in found]
+        found += [f for f in _raw_html_literals(text, same_origin, depth, markup, textarea if markup else True, framework if markup else None) if f not in found]
     return found + _data_imports(text, same_origin, depth)
 
 
@@ -4051,19 +4070,20 @@ def _js_skip(text, i, mask):
     """At i in text (one expression's code), the end of the string, template or regex literal or
     comment starting there and whether it is a string or template literal; or None. A regex
     literal is lexed as one token, so its quotes open no string (/don't/; Codex security review on
-    #33, 2c10866). mask (as long as text) records the comments passed, so a comment's punctuation
-    before a "/" can't decide whether it divides."""
+    #33, 2c10866). mask (as long as text) records the literals (1) and comments (2) passed, so a
+    "/" is judged on code only: neither a comment's punctuation nor a literal's text can decide
+    whether it divides."""
     c = text[i]
     if c not in "\"'`/":
         return None
     m = JS_LITERAL_OR_COMMENT.match(text, i)
     if m:
-        if not m.group(1):
-            mask[i:m.end()] = b"\x02" * (m.end() - i)
+        mask[i:m.end()] = (b"\x01" if m.group(1) else b"\x02") * (m.end() - i)
         return m.end(), bool(m.group(1))
     if c == "/":
         end = _regex_literal_end(text, i, 0, mask)
         if end > 0:
+            mask[i:end] = b"\x01" * (end - i)
             return end, False
     return None
 
@@ -4120,12 +4140,13 @@ TITLE_ELEMENT = re.compile(r"(?is)<title(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"
 SCRIPT_END_TAG = re.compile(r"(?is)</script(?=[\t\n\f\r />])[^>]*>?$")
 
 
-def _script_spans(text, textarea):
+def _script_spans(text, textarea, expressions=None):
     """The (start, end) of each script body the markup walk finds, as _offline_web finds them:
     a "<script>" inside a comment, a <textarea> or a quoted value is not one, and an HTML
-    script ends where the tokenizer ends it."""
+    script ends where the tokenizer ends it. With expressions ("vue" or "svelte"), nor is one
+    inside a template expression ({'<script>'})."""
     spans = []
-    for part in _markup_parts(text, textarea):
+    for part in _markup_parts(text, textarea, expressions):
         if not (part.group(2) and part.group(3).lower() == "script"):
             continue
         head = SCRIPT_ELEMENT.match(text, part.start())
@@ -4136,11 +4157,12 @@ def _script_spans(text, textarea):
     return spans
 
 
-def _raw_html_active(text, markup, textarea=True):
+def _raw_html_active(text, markup, textarea=True, framework=None):
     """Whether a raw-HTML sink starting at a position is live syntax, not words in a comment or a
     string (Codex on #33, 9a1cfa0). In JS, outside every comment and literal in one of the readings
     (the raw text and its two JSX views, so JSX-text apostrophes can't hide a sink). In markup,
-    v-html and {@html} outside HTML comments and scripts, and the JS sinks only in a script's code."""
+    v-html and {@html} outside HTML comments and scripts, and the JS sinks only in a script's code.
+    With framework, as _offline_web reads it: markup first and expressions first."""
     if not markup:
         views = [text]
         try:
@@ -4149,14 +4171,18 @@ def _raw_html_active(text, markup, textarea=True):
             pass
         masks = [_js_lexical_mask(v, True) for v in views if len(v) == len(text)]
         return lambda m: any(_code_at(mask, text, m.start()) for mask in masks)
-    shown = _markup_mask(text)
     # Script bodies come from the markup walk, not a search for "<script>": one inside an HTML
     # comment (Codex security review on #33, 984fc98), a <textarea> or a <title> (2c10866) opens
-    # nothing. Two readings, titles kept and titles blanked; a sink live in either is live.
+    # nothing. Readings: titles kept and titles blanked; in Svelte and Vue, each also with
+    # template expressions read first, as _offline_web does, so a "<script>" or "<!--" in an
+    # expression's string opens nothing (ea07067). A sink live in any reading is live.
     untitled = TITLE_ELEMENT.sub(lambda t: re.sub(r"[^\n]", " ", t.group(0)), text)
-    readings = [_script_spans(text, textarea)]
-    if untitled != text:
-        readings.append(_script_spans(untitled, textarea))
+    readings = []
+    for expr in (None, framework) if framework else (None,):
+        shown = _markup_mask(text, expressions=expr)
+        readings.append((shown, _script_spans(text, textarea, expr)))
+        if untitled != text:
+            readings.append((shown, _script_spans(untitled, textarea, expr)))
     bodies = {}   # (start, end): the body and its lexical mask, made once
     def body(a, b):
         if (a, b) not in bodies:
@@ -4164,10 +4190,10 @@ def _raw_html_active(text, markup, textarea=True):
         return bodies[(a, b)]
     def active(m):
         p = m.start()
-        if shown[p] != text[p]:
-            return False
         js = m.group(0).lstrip("\"'`").startswith(("srcDoc", "dangerously", "__html"))
-        for spans in readings:
+        for shown, spans in readings:
+            if shown[p] != text[p]:
+                continue
             # Spans are in order and disjoint: the one holding p, if any, is the last to start
             # at or before it.
             k = bisect.bisect_right(spans, (p, len(text) + 1)) - 1
@@ -4181,11 +4207,11 @@ def _raw_html_active(text, markup, textarea=True):
     return active
 
 
-def _raw_html_literals(text, same_origin, depth, markup=False, textarea=True):
+def _raw_html_literals(text, same_origin, depth, markup=False, textarea=True, framework=None):
     """Findings in the literal markup a raw-HTML binding renders: its string literals, joined in
     order and JS-unescaped, read as an HTML document like an iframe's srcdoc (three levels deep at
     most). Only literals are read; an expression's runtime value is not known here."""
-    found, seen, active, budget = [], set(), _raw_html_active(text, markup, textarea), RAW_HTML_BUDGET
+    found, seen, active, budget = [], set(), _raw_html_active(text, markup, textarea, framework), RAW_HTML_BUDGET
     for m in RAW_HTML_SINK.finditer(text):
         if not active(m):
             continue
