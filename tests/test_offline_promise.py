@@ -3263,5 +3263,83 @@ class OfflinePromise(unittest.TestCase):
                 (self.repo / "src/i.html").unlink(missing_ok=True)
                 self.clean("src/i.html", source)
 
+    def test_trivia_around_loader_syntax_is_skipped(self):
+        # Codex security review on #33 (2c10866): JS allows comments wherever whitespace goes, so
+        # new/* c */Worker(url) passed (only whitespace was allowed after "new"); comments fit around
+        # property assignments, keys and loader calls too.
+        url = "'https://evil.example/p.js'"
+        for source in [
+                "new/* legal trivia */Worker(" + url + ");\n",
+                "new /* a */ window/* b */./* c */Worker /* d */ (" + url + ");\n",
+                "new// x\nImage(" + url + ");\n",
+                "self /* r */ . /* s */ importScripts /* t */ (" + url + ");\n",
+                "s.src /* c */ = " + url + ";\n",
+                "const o = { src /* c */ : " + url + " };\n",
+                "s.setAttribute /* c */ ('src', " + url + ");\n",
+                "s.setAttributeNS// c\n(null, 'src', " + url + ");\n"]:
+            with self.subTest(source=source[:60]):
+                self.flags("src/a.js", source, "absolute-url evil.example")
+        for source in ["new/* c */Worker('./w.js');\n",
+                       "s.src /* https://evil.example/x */ = './a.js';\n",
+                       "const o = { title /* c */ : 'https://example.com/about' };\n",
+                       "s.getAttribute /* c */ ('src');\n"]:
+            with self.subTest(source=source[:60]):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.assertEqual(self.clean("src/a.js", source), 1)
+
+    def test_regex_literals_hold_no_string_quotes_in_raw_html_payloads(self):
+        # Codex security review on #33 (2c10866): in __html: (/don't/.test(x), '<img ...>'), the
+        # apostrophe in the regex opened a string, so the real literal was never extracted.
+        paths = ("src/a.js", "src/a.jsx", "src/v.vue", "src/s.svelte")
+        payload = "'<img src=x onerror=fetch(u)>'"
+        for rel, source in [
+                ("src/a.js", "el({__html: (/don't/.test(x), " + payload + ")});\n"),
+                ("src/a.js", "el({__html: (/\"/.test(x), \"<img src=x onerror=fetch(u)>\")});\n"),
+                ("src/a.jsx", "const f = <iframe srcDoc={(/it's/.test(x), " + payload + ")} />;\n"),
+                ("src/v.vue", "<template><div v-html=\"(/don't/.test(x), " + payload + ")\"></div></template>\n"),
+                ("src/s.svelte", "<div>{@html (/don't/.test(x), " + payload + ")}</div>\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.flags(rel, source, "fetch")
+        for rel, source in [
+                ("src/a.js", "el({__html: (/'<img onerror=fetch(u)>'/.test(x), '<b>hi</b>')});\n"),
+                ("src/a.js", "el({__html: a / 2 + '<b>x</b>' + b / 3});\n")]:
+            with self.subTest(source=source[:70]):
+                for old in paths:
+                    (self.repo / old).unlink(missing_ok=True)
+                self.clean(rel, source)
+
+    def test_raw_html_script_spans_come_from_parsed_markup(self):
+        # Codex security review on #33 (2c10866): "<script>" inside a <textarea> or <title> is text,
+        # but it was taken as a script, so its backtick turned a later real script's sink into string.
+        payload = "'<img src=x onerror=fetch(u)>'"
+        real = "<script>root.render(el({dangerouslySetInnerHTML: {__html: " + payload + "}}));</script>\n"
+        for source in [
+                "<textarea><script>`</textarea>\n" + real,
+                "<title><script>`</title>\n" + real,
+                "<textarea><script>'</textarea>\n" + real,
+                "<p title=\"<script>`\">x</p>\n" + real]:
+            with self.subTest(source=source[:40]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.flags("src/i.html", source, "fetch")
+        for source in [
+                "<textarea><script>root.render(el({__html: " + payload + "}))</script></textarea>\n",
+                "<script>const d = `<script>__html: " + payload + "`;</script>\n"]:
+            with self.subTest(source=source[:40]):
+                (self.repo / "src/i.html").unlink(missing_ok=True)
+                self.clean("src/i.html", source)
+
+    def test_interpolation_line_comments_end_at_every_line_terminator(self):
+        # Codex security review on #33 (2c10866): a // comment inside ${...} ended only at LF, so
+        # after U+2028 the live render was read as comment up to the closing backtick.
+        sink = "root.render(el({__html:'<img onerror=fetch(u)>'}))"
+        for end in ("\n", "\r", "\u2028", "\u2029"):
+            with self.subTest(end=repr(end)):
+                (self.repo / "src/a.js").unlink(missing_ok=True)
+                self.flags("src/a.js", "const p = `${(n, // comment" + end + sink + ")}`;\n", "fetch")
+        (self.repo / "src/a.js").unlink(missing_ok=True)
+        self.clean("src/a.js", "const p = `${(n, // comment " + sink + "\n 1)}`;\n")
+
 if __name__ == "__main__":
     unittest.main()

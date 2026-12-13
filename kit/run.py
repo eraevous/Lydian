@@ -13,6 +13,7 @@ as they are; they don't describe where the kit runs.
 import argparse
 import ast
 import base64
+import bisect
 import glob
 import hashlib
 import html
@@ -2343,15 +2344,18 @@ URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 # x.src = /* c */ 'https://x'; Codex security review on #33, 0eee51f): that branch needs a quote, so an
 # unquoted HTML value starting "(" stays a relative path. The gap may only come before a quote: after
 # the last one is the value itself, so href="(https://x)" stays relative (Codex on #33, 058dca3).
+# JS trivia: whitespace and comments, which may sit wherever whitespace may (new/* c */Worker(url),
+# s.src /* c */ = url; Codex security review on #33, 2c10866). Each character matches one way only.
+_TRIVIA = r"(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029])*"
 _LITERAL_GAP = r"(?:\s|\(|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029])*"
 ABSOLUTE_ATTR = re.compile(r"(?i)\b(?:src|href|action|formaction|poster|data|background|cite|manifest)"
-                           r"\s*=(?:\s*(?:\{\s*)?(?:\\?[\"'`]\s*){0,2}|" + _LITERAL_GAP + r"(?:\{" + _LITERAL_GAP
+                           + _TRIVIA + r"=(?:\s*(?:\{\s*)?(?:\\?[\"'`]\s*){0,2}|" + _LITERAL_GAP + r"(?:\{" + _LITERAL_GAP
                            + r")?(?:\\?[\"'`]" + _LITERAL_GAP + r")?\\?[\"'`]\s*)" + URL_HOST)
 # DOM calls that load a literal URL they are given: setAttribute("src", ...), a src or href property
 # in an object literal, new Audio/Image/Worker(...) and importScripts(...) (fresh-context review,
 # HO-LYD-20261202-4P34). A quoted key is the same property, and a global receiver (self.importScripts,
 # new window.Worker) the same function (Codex security review on #33, 515de2d).
-_GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)\s*\??\.\s*)*"
+_GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)" + _TRIVIA + r"\??\." + _TRIVIA + r")*"
 # setAttributeNS(ns, name, url) sets the same attribute, and an SVG <image> loads xlink:href set
 # through the XLink namespace: the namespace is null, a string or a name, and the name may be
 # qualified (Codex security review on #33, 121c3df).
@@ -2359,12 +2363,12 @@ _GLOBAL_RECEIVER = r"(?:(?:window|self|globalThis)\s*\??\.\s*)*"
 # setAttribute(('src'), url); Codex security review on #33, 4a9cc06): before it the literal gap,
 # after it the closing gap, each alternative matching one way only.
 _CLOSE_GAP = r"(?:\s|\)|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n\r  ]*[\n\r  ])*"
-_SET_ATTRIBUTE = (r"\bsetAttribute(?:NS\s*\(" + _LITERAL_GAP + r"(?:[\"'`][^\"'`\n]*[\"'`]|[\w$.]+)" + _CLOSE_GAP
-                  + r"," + _LITERAL_GAP + r"[\"'`](?:[A-Za-z][\w.-]*:)?|\s*\(" + _LITERAL_GAP + r"[\"'`])")
+_SET_ATTRIBUTE = (r"\bsetAttribute(?:NS" + _TRIVIA + r"\(" + _LITERAL_GAP + r"(?:[\"'`][^\"'`\n]*[\"'`]|[\w$.]+)" + _CLOSE_GAP
+                  + r"," + _LITERAL_GAP + r"[\"'`](?:[A-Za-z][\w.-]*:)?|" + _TRIVIA + r"\(" + _LITERAL_GAP + r"[\"'`])")
 ABSOLUTE_LOADER = re.compile(r"(?:" + _SET_ATTRIBUTE + r"(?:src|href|action|formaction|poster|data|background|manifest)"
-                             r"[\"'`]" + _CLOSE_GAP + r",|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)\s*:|"
-                             r"\bnew\s+" + _GLOBAL_RECEIVER + r"(?:Audio|Image|Worker|SharedWorker)\s*\(|"
-                             r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts\s*\()" + _LITERAL_GAP + r"[\"'`]\s*" + URL_HOST)
+                             r"[\"'`]" + _CLOSE_GAP + r",|(?:(?<![\w$])(?:src|href)|\"(?:src|href)\"|'(?:src|href)'|`(?:src|href)`)" + _TRIVIA + r":|"
+                             r"\bnew(?![\w$])" + _TRIVIA + _GLOBAL_RECEIVER + r"(?:Audio|Image|Worker|SharedWorker)" + _TRIVIA + r"\(|"
+                             r"(?<![\w$.])" + _GLOBAL_RECEIVER + r"importScripts" + _TRIVIA + r"\()" + _LITERAL_GAP + r"[\"'`]\s*" + URL_HOST)
 # Quoted, or unquoted up to whitespace or ">" (an encoded space stays inside the raw value;
 # Codex security review on #33, c2b0d8f).
 # Each quote closes only itself: an apostrophe can sit inside a double-quoted value (Codex
@@ -2990,8 +2994,10 @@ def _js_lexical_mask(text, interpolations=False):
                 end = j + 2
                 depths.append([0, end])
         elif text.startswith("//", i):
-            end = text.find("\n", i)
-            end = n if end < 0 else end
+            # A line comment ends at any JS line terminator: CR, LF, U+2028 or U+2029 (Codex
+            # security review on #33, 2c10866).
+            line = JS_LINE_END.search(text, i)
+            end = line.start() if line else n
         elif text.startswith("/*", i):
             end = text.find("*/", i + 2)
             end = n if end < 0 else end + 2
@@ -4021,7 +4027,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             if expanded != text:
                 found += _absolute_urls(expanded)
     if RAW_HTML_SINK.search(text):
-        found += [f for f in _raw_html_literals(text, same_origin, depth, markup) if f not in found]
+        found += [f for f in _raw_html_literals(text, same_origin, depth, markup, textarea if markup else True) if f not in found]
     return found + _data_imports(text, same_origin, depth)
 
 
@@ -4041,27 +4047,63 @@ RAW_HTML_WINDOW = 65536
 RAW_HTML_BUDGET = 1 << 18
 
 
+def _js_skip(text, i, mask):
+    """At i in text (one expression's code), the end of the string, template or regex literal or
+    comment starting there and whether it is a string or template literal; or None. A regex
+    literal is lexed as one token, so its quotes open no string (/don't/; Codex security review on
+    #33, 2c10866). mask (as long as text) records the comments passed, so a comment's punctuation
+    before a "/" can't decide whether it divides."""
+    c = text[i]
+    if c not in "\"'`/":
+        return None
+    m = JS_LITERAL_OR_COMMENT.match(text, i)
+    if m:
+        if not m.group(1):
+            mask[i:m.end()] = b"\x02" * (m.end() - i)
+        return m.end(), bool(m.group(1))
+    if c == "/":
+        end = _regex_literal_end(text, i, 0, mask)
+        if end > 0:
+            return end, False
+    return None
+
+
+def _js_string_literals(text):
+    """The string and template literals of an expression's code, in order (comments and regex
+    literals passed over)."""
+    i, n, mask, found = 0, len(text), bytearray(len(text)), []
+    while i < n:
+        token = _js_skip(text, i, mask)
+        if token:
+            if token[1]:
+                found.append(text[i:token[0]])
+            i = token[0]
+        else:
+            i += 1
+    return found
+
+
 def _expression_end(text, start):
-    """Where the expression starting at start ends: the first , ; ) ] or } outside strings and
-    brackets, or the end of a bounded window."""
-    depth, i, end = 0, start, min(len(text), start + RAW_HTML_WINDOW)
+    """Where the expression starting at start ends: the first , ; ) ] or } outside strings,
+    comments, regex literals and brackets, or the end of a bounded window."""
+    window = text[start:min(len(text), start + RAW_HTML_WINDOW)]
+    depth, i, end, mask = 0, 0, len(window), bytearray(len(window))
     while i < end:
-        c = text[i]
-        if c in "\"'`/":
-            m = JS_LITERAL_OR_COMMENT.match(text, i)
-            if m:
-                i = m.end()
-                continue
+        c = window[i]
+        token = _js_skip(window, i, mask)
+        if token:
+            i = token[0]
+            continue
         if c in "([{":
             depth += 1
         elif c in ")]}":
             if not depth:
-                return i
+                return start + i
             depth -= 1
         elif c in ",;" and not depth:
-            return i
+            return start + i
         i += 1
-    return end
+    return start + end
 
 
 def _code_at(mask, text, p):
@@ -4071,7 +4113,30 @@ def _code_at(mask, text, p):
                            and text.startswith(text[p] + "__html" + text[p], p))
 
 
-def _raw_html_active(text, markup):
+# A <title> element holds text only (RCDATA), so a "<script>" inside it opens nothing. The markup
+# walk doesn't model it (it errs toward reading more), so raw-HTML sinks get a second reading with
+# titles blanked (Codex security review on #33, 2c10866).
+TITLE_ELEMENT = re.compile(r"(?is)<title(?=[\t\n\f\r />]|$)(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</title(?=[\t\n\f\r />])[^>]*>?|$)")
+SCRIPT_END_TAG = re.compile(r"(?is)</script(?=[\t\n\f\r />])[^>]*>?$")
+
+
+def _script_spans(text, textarea):
+    """The (start, end) of each script body the markup walk finds, as _offline_web finds them:
+    a "<script>" inside a comment, a <textarea> or a quoted value is not one, and an HTML
+    script ends where the tokenizer ends it."""
+    spans = []
+    for part in _markup_parts(text, textarea):
+        if not (part.group(2) and part.group(3).lower() == "script"):
+            continue
+        head = SCRIPT_ELEMENT.match(text, part.start())
+        if not head or head.group(2) is None:
+            continue
+        tail = SCRIPT_END_TAG.search(part.group(2))
+        spans.append((head.start(2), part.start() + len(part.group(2)) - (len(tail.group(0)) if tail else 0)))
+    return spans
+
+
+def _raw_html_active(text, markup, textarea=True):
     """Whether a raw-HTML sink starting at a position is live syntax, not words in a comment or a
     string (Codex on #33, 9a1cfa0). In JS, outside every comment and literal in one of the readings
     (the raw text and its two JSX views, so JSX-text apostrophes can't hide a sink). In markup,
@@ -4085,26 +4150,42 @@ def _raw_html_active(text, markup):
         masks = [_js_lexical_mask(v, True) for v in views if len(v) == len(text)]
         return lambda m: any(_code_at(mask, text, m.start()) for mask in masks)
     shown = _markup_mask(text)
-    # Scripts are found in the markup with its comments blanked: a "<script>" inside an HTML
-    # comment opens nothing (Codex security review on #33, 984fc98).
-    scripts = [(s.start(1), s.end(1), _js_lexical_mask(text[s.start(1):s.end(1)], True)) for s in SCRIPT_BODY.finditer(shown)]
+    # Script bodies come from the markup walk, not a search for "<script>": one inside an HTML
+    # comment (Codex security review on #33, 984fc98), a <textarea> or a <title> (2c10866) opens
+    # nothing. Two readings, titles kept and titles blanked; a sink live in either is live.
+    untitled = TITLE_ELEMENT.sub(lambda t: re.sub(r"[^\n]", " ", t.group(0)), text)
+    readings = [_script_spans(text, textarea)]
+    if untitled != text:
+        readings.append(_script_spans(untitled, textarea))
+    bodies = {}   # (start, end): the body and its lexical mask, made once
+    def body(a, b):
+        if (a, b) not in bodies:
+            bodies[(a, b)] = (text[a:b], _js_lexical_mask(text[a:b], True))
+        return bodies[(a, b)]
     def active(m):
         p = m.start()
         if shown[p] != text[p]:
             return False
-        inside = next(((a, mask) for a, b, mask in scripts if a <= p < b), None)
         js = m.group(0).lstrip("\"'`").startswith(("srcDoc", "dangerously", "__html"))
-        if inside:
-            return js and _code_at(inside[1], text[inside[0]:], p - inside[0])
-        return not js
+        for spans in readings:
+            # Spans are in order and disjoint: the one holding p, if any, is the last to start
+            # at or before it.
+            k = bisect.bisect_right(spans, (p, len(text) + 1)) - 1
+            inside = spans[k] if k >= 0 and spans[k][0] <= p < spans[k][1] else None
+            if inside:
+                if js and _code_at(body(*inside)[1], body(*inside)[0], p - inside[0]):
+                    return True
+            elif not js:
+                return True
+        return False
     return active
 
 
-def _raw_html_literals(text, same_origin, depth, markup=False):
+def _raw_html_literals(text, same_origin, depth, markup=False, textarea=True):
     """Findings in the literal markup a raw-HTML binding renders: its string literals, joined in
     order and JS-unescaped, read as an HTML document like an iframe's srcdoc (three levels deep at
     most). Only literals are read; an expression's runtime value is not known here."""
-    found, seen, active, budget = [], set(), _raw_html_active(text, markup), RAW_HTML_BUDGET
+    found, seen, active, budget = [], set(), _raw_html_active(text, markup, textarea), RAW_HTML_BUDGET
     for m in RAW_HTML_SINK.finditer(text):
         if not active(m):
             continue
@@ -4116,7 +4197,7 @@ def _raw_html_literals(text, same_origin, depth, markup=False):
                 expr = _html_unescape(value[1:-1] if value[0] in "\"'" else value)
             else:
                 expr = text[m.end():_expression_end(text, m.end())]
-            doc = _js_unescape("".join(s.group(1)[1:-1] for s in JS_LITERAL_OR_COMMENT.finditer(expr) if s.group(1)))
+            doc = _js_unescape("".join(s[1:-1] for s in _js_string_literals(expr)))
         # Each distinct payload is read once: a file repeating one binding costs one reading.
         if "<" not in doc or doc in seen:
             continue
