@@ -2665,6 +2665,21 @@ class OfflinePromise(unittest.TestCase):
                     + oid + "size 42\n")
             self.flags("src/payload.js", text, "src/payload.js: git-lfs-pointer")
 
+    def test_git_lfs_leading_whitespace_before_the_version_line_fails(self):
+        # git-lfs trims surrounding whitespace from the whole pointer before reading its lines
+        # (bytes.TrimSpace), so a space, tab or other whitespace before the version line still makes
+        # a pointer it smudges. Those passed as ordinary JS on e632ab8 (Codex security review on #33,
+        # 4905278984).
+        oid = "oid sha256:" + "4d7a2146" * 8 + "\n"
+        body = "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n"
+        for prefix in (" ", "\t", "  \t ", "\n \n\t", "\v", "\f", "\u00a0", "\u3000", " \r\n "):
+            with self.subTest(prefix=prefix):
+                self.write("src/a.py", "x = 1\n")
+                try:
+                    self.flags("src/payload.js", prefix + body, "src/payload.js: git-lfs-pointer")
+                finally:
+                    (self.repo / "src/payload.js").unlink()
+
     def test_git_lfs_decoys_pass(self):
         # Code that names the spec or an oid is ordinary code; a pointer for a file the module
         # doesn't read (an image) changes nothing.
@@ -2684,6 +2699,11 @@ class OfflinePromise(unittest.TestCase):
                                     "oid sha256:${digest}\n"
                                     "size ${n}`;\n"
                                     "export default pointer;\n"), 1)
+        # git-lfs trims only the pointer's ends: whitespace before a later line still makes it no pointer.
+        self.assertEqual(self.clean("src/lfs.js",
+                                    "version https://git-lfs.github.com/spec/v1\n"
+                                    "\toid sha256:" + "0" * 64 + "\n"
+                                    "size 9\n"), 1)
         self.assertEqual(self.clean("src/lfs.py",
                                     'POINTER = """version https://git-lfs.github.com/spec/v1\n'
                                     "oid sha256:%s\n"

@@ -2335,11 +2335,13 @@ OFFLINE_KEYS = {"paths", "allow", "same_origin_fetch"}
 # key need only start "ext-<digit>-<word character>"; the rest of it is never checked
 # ("ext-0-foo_bar", Codex security review on #33, ac34cf0). Any other key, or a line git-lfs can't
 # read (indented, or with no space), rules the file out, so code that quotes a pointer stays code.
+# git-lfs first trims whitespace from the pointer's ends (bytes.TrimSpace), so whitespace before the
+# version line is no indent (Codex security review on #33, e632ab8); str.lstrip trims a superset.
 LFS_POINTER_LINE = re.compile(r"(?i)(?:(?:version|oid|size)|ext-[0-9]-[0-9a-z_][^ ]*) ")
 
 
 def _lfs_pointer(text):
-    lines = [line for line in text.split("\n") if line.strip(" \t")]
+    lines = [line for line in text.lstrip().split("\n") if line.strip(" \t")]
     return (any(line.lower().startswith("oid sha256:") for line in lines)
             and all(LFS_POINTER_LINE.match(line) for line in lines))
 # An absolute or protocol-relative URL: a scheme ("https:", "http:evil"), or two slashes either way.
