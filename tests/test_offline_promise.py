@@ -2644,6 +2644,27 @@ class OfflinePromise(unittest.TestCase):
                 finally:
                     (self.repo / rel).unlink()
 
+    def test_git_lfs_extension_keys_of_any_name_fail(self):
+        # git-lfs reads each line as key, one space, value, and takes any key it doesn't expect as an
+        # extension when it starts "ext-<digit>-<word character>"; the rest of the key is never
+        # checked. A pointer whose extension name has "_" or any other character passed on ac34cf0
+        # (Codex security review on #33, 4904310100).
+        oid = "oid sha256:" + "4d7a2146" * 8 + "\n"
+        ext = " sha256:" + "0f" * 32 + "\n"
+        for key in ("ext-0-foo_bar", "ext-1-Foo", "ext-9-_x", "ext-0-a.b", "ext-0-a+b/c", "ext-0-aé",
+                    "ext-0-a\tb", "EXT-0-foo_bar"):
+            text = "version https://git-lfs.github.com/spec/v1\n" + key + ext + oid + "size 42\n"
+            with self.subTest(key=key):
+                self.write("src/a.py", "x = 1\n")
+                try:
+                    self.flags("src/payload.js", text, "src/payload.js: git-lfs-pointer")
+                finally:
+                    (self.repo / "src/payload.js").unlink()
+        with self.subTest(key="two extensions"):
+            text = ("version https://git-lfs.github.com/spec/v1\next-0-foo_bar" + ext + "ext-1-baz~1" + ext
+                    + oid + "size 42\n")
+            self.flags("src/payload.js", text, "src/payload.js: git-lfs-pointer")
+
     def test_git_lfs_decoys_pass(self):
         # Code that names the spec or an oid is ordinary code; a pointer for a file the module
         # doesn't read (an image) changes nothing.
@@ -2655,6 +2676,21 @@ class OfflinePromise(unittest.TestCase):
         self.assertEqual(self.clean("src/lfs.js",
                                     "version = 'https://git-lfs.github.com/spec/v1'\n"
                                     "oid = 'sha256:' + digest\n"), 1)
+        # A pointer quoted in ordinary code: a line git-lfs couldn't read (indented, or no space)
+        # means it isn't a pointer, whatever its other lines' keys are.
+        self.assertEqual(self.clean("src/lfs.js",
+                                    "export const pointer = `version https://git-lfs.github.com/spec/v1\n"
+                                    "ext-0-foo_bar sha256:00\n"
+                                    "oid sha256:${digest}\n"
+                                    "size ${n}`;\n"
+                                    "export default pointer;\n"), 1)
+        self.assertEqual(self.clean("src/lfs.py",
+                                    'POINTER = """version https://git-lfs.github.com/spec/v1\n'
+                                    "oid sha256:%s\n"
+                                    "size %d\n"
+                                    '"""\n'
+                                    "def pointer(digest, n):\n"
+                                    "    return POINTER % (digest, n)\n"), 2)  # with lfs.js above
 
     # --- Wiring --------------------------------------------------------------------------------
 

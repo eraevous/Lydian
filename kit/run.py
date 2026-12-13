@@ -2331,7 +2331,11 @@ OFFLINE_KEYS = {"paths", "allow", "same_origin_fetch"}
 # them the oid. The shared checkout doesn't fetch LFS, so a covered file committed through LFS is
 # only this pointer there, and its real object is never read (Codex security review on #33).
 # Matched loosely (any case, any version URL) so a noncanonical pointer git-lfs still accepts fails too.
-LFS_POINTER_LINE = re.compile(r"(?i)[0-9a-z.\-]+ ")
+# A key is what git-lfs splits off at the first space: version, oid or size, or an extension, whose
+# key need only start "ext-<digit>-<word character>"; the rest of it is never checked
+# ("ext-0-foo_bar", Codex security review on #33, ac34cf0). Any other key, or a line git-lfs can't
+# read (indented, or with no space), rules the file out, so code that quotes a pointer stays code.
+LFS_POINTER_LINE = re.compile(r"(?i)(?:(?:version|oid|size)|ext-[0-9]-[0-9a-z_][^ ]*) ")
 
 
 def _lfs_pointer(text):
