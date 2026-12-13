@@ -2327,6 +2327,17 @@ OFFLINE_MARKUP_EXT = (".html", ".htm", ".vue", ".svelte", ".svg")
 OFFLINE_CSS_EXT = (".css", ".scss", ".less")
 OFFLINE_JS_APIS = ("XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon")
 OFFLINE_KEYS = {"paths", "allow", "same_origin_fetch"}
+# A Git LFS pointer, as git-lfs reads one: blank lines skipped, every other line "key value", one of
+# them the oid. The shared checkout doesn't fetch LFS, so a covered file committed through LFS is
+# only this pointer there, and its real object is never read (Codex security review on #33).
+# Matched loosely (any case, any version URL) so a noncanonical pointer git-lfs still accepts fails too.
+LFS_POINTER_LINE = re.compile(r"(?i)[0-9a-z.\-]+ ")
+
+
+def _lfs_pointer(text):
+    lines = [line for line in text.split("\n") if line.strip(" \t")]
+    return (any(line.lower().startswith("oid sha256:") for line in lines)
+            and all(LFS_POINTER_LINE.match(line) for line in lines))
 # An absolute or protocol-relative URL: a scheme ("https:", "http:evil"), or two slashes either way.
 NOT_RELATIVE = re.compile(r"^\s*(?:[A-Za-z][\w+.-]*:|[/\\]{2})")
 URL_CONTROLS = re.compile(r"[\x00-\x20\x7f]")
@@ -4819,6 +4830,11 @@ def offline_promise(root, config, policy):
     for path in sorted(set(files)):
         rel = path.relative_to(root).as_posix()
         lower = rel.lower()
+        if lower.endswith((".py", ".go") + OFFLINE_JS_EXT + OFFLINE_MARKUP_EXT + OFFLINE_CSS_EXT):
+            text = read(path)
+            if _lfs_pointer(text):
+                findings.append((rel, "git-lfs-pointer"))
+                continue
         if lower.endswith(".py"):
             # Python that writes HTML (Fathom's reports) carries its resource URLs in strings.
             text = read(path)

@@ -2620,6 +2620,42 @@ class OfflinePromise(unittest.TestCase):
         self.write("src/a.py", "x = 1\n")
         self.flags("src/a.py", "x = 1\n", "src/linked", "symlink")
 
+    def test_git_lfs_pointers_under_offline_paths_fail(self):
+        # CI checks out without Git LFS, so a covered file committed through LFS is only its pointer
+        # here; the real object, which a developer or build materializes, is never read (Codex
+        # security review on #33, 505fbd8).
+        oid = "oid sha256:" + "4d7a2146" * 8 + "\n"
+        for rel, text in (
+            ("src/payload.js", "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n"),
+            ("src/payload.js", "\n\nversion https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n\n"),
+            ("src/payload.js", "version https://hawser.github.com/spec/v1\n" + oid + "size 42\n"),
+            ("src/payload.js", "version http://git-media.io/v/2\n" + oid + "size 42\n"),
+            ("src/payload.js", "version https://git-lfs.github.com/spec/v1\r\n" + oid.replace("\n", "\r\n") + "size 42\r\n"),
+            ("src/payload.js", "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\next-0-foo sha256:00\n"),
+            ("src/tool.py", "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n"),
+            ("src/page.html", "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n"),
+            ("src/site.css", "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n"),
+            ("src/main.go", "version https://git-lfs.github.com/spec/v1\n" + oid + "size 42\n"),
+        ):
+            with self.subTest(rel=rel, text=text):
+                self.write("src/a.py", "x = 1\n")
+                try:
+                    self.flags(rel, text, rel + ": git-lfs-pointer")
+                finally:
+                    (self.repo / rel).unlink()
+
+    def test_git_lfs_decoys_pass(self):
+        # Code that names the spec or an oid is ordinary code; a pointer for a file the module
+        # doesn't read (an image) changes nothing.
+        self.write("src/logo.png", "version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 + "\nsize 9\n")
+        self.assertEqual(self.clean("src/lfs.js",
+                                    "// see https://git-lfs.github.com/spec/v1\n"
+                                    "const pointer = 'version https://git-lfs.github.com/spec/v1\\noid sha256:' + oid;\n"
+                                    "export const size = pointer.length;\n"), 1)
+        self.assertEqual(self.clean("src/lfs.js",
+                                    "version = 'https://git-lfs.github.com/spec/v1'\n"
+                                    "oid = 'sha256:' + digest\n"), 1)
+
     # --- Wiring --------------------------------------------------------------------------------
 
     def test_production_suites_carry_it_as_optional(self):
