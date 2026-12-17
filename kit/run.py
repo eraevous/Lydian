@@ -21,6 +21,7 @@ import json
 import os
 import posixpath
 import re
+import tokenize
 import unicodedata
 import urllib.parse
 from pathlib import Path
@@ -2346,13 +2347,20 @@ def _lfs_pointer(text):
             and all(LFS_POINTER_LINE.match(line) for line in lines))
 # An absolute or protocol-relative URL: a scheme ("https:", "http:evil"), or two slashes either way.
 NOT_RELATIVE = re.compile(r"^\s*(?:[A-Za-z][\w+.-]*:|[/\\]{2})")
-URL_CONTROLS = re.compile(r"[\x00-\x20\x7f]")
+URL_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
 SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 # Two or more separators: a URL parser reads ///host as //host (Codex security review on #33).
 # A special scheme takes any number of separators (http:/host and http:host resolve to
 # http://host against another scheme's base; Codex security review on #33, bc44b3c).
 # The scheme in any case (HTTPS://; Codex on #33, 9fb9707).
 URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
+
+
+def _url_finding(authority):
+    """The finding for a URL_HOST authority: the host (and port) only. Userinfo before the last "@"
+    is a credential, and findings are printed to the Actions log and job summary, so it is dropped
+    here, before reporting or matching an allow line (Copilot on #33, c6c400b)."""
+    return f"absolute-url {authority.rpartition('@')[2].lower()}"
 # srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
 # A framework binding may wrap the value in braces or a second quote (JSX src={'https://x'}, Svelte
@@ -2395,7 +2403,11 @@ SRCSET = re.compile(r"(?i)\b(?:image)?srcset\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*
 PING = re.compile(r"(?i)(?<![\w-])ping\s*=\s*(?:\\?\"([^\"]*)\"|\\?'([^']*)'|([^\t\n\f\r \"'>]+))")
 # url( needs a left boundary, and new URL(...) only parses a URL (isValidUrl('https://x'),
 # new URL(...); fresh-context review, HO-LYD-20261202-4P34).
-ABSOLUTE_CSS = re.compile(r"(?i)(?:(?<![\w$-])(?<!new\s)url\(\s*[\"']?\s*|@import\s+(?:url\(\s*)?[\"']?\s*)" + URL_HOST)
+# Comments may sit before a quoted URL, after @import or inside url( (Copilot on #33, c6c400b);
+# the comment pattern is unambiguous, so it can't backtrack.
+CSS_GAP = r"(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*"
+ABSOLUTE_CSS = re.compile(r"(?i)(?:(?<![\w$-])(?<!new\s)url\((?:" + CSS_GAP + r"[\"'])?\s*|@import" + CSS_GAP
+                          + r"(?:url\((?:" + CSS_GAP + r"[\"'])?\s*|[\"']\s*)?)" + URL_HOST)
 # Whitespace and comments between the keyword and the string, written so no character can be
 # matched two ways (CodeQL flagged exponential backtracking in /\*.*?\*/ repeated): one whitespace
 # character, an unrolled /* */ comment, or a // comment to its line terminator; then an optional "(" with
@@ -2748,12 +2760,12 @@ def _absolute_urls_raw(text, css, drop_split=False):
         # An @namespace URI is a name, never fetched (@namespace svg url(http://www.w3.org/2000/svg);
         # fresh-context review, HO-LYD-20261202-4P34). Blanked to the same length, so offsets hold.
         text = re.sub(r"(?i)@namespace\b[^;{}]*;", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
-    found = [f"absolute-url {m.group(1).lower()}"
+    found = [_url_finding(m.group(1))
              for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_LOADER))
              for m in pattern.finditer(text) if keep(m, text)]
     for m in IMAGE_SET.finditer(text if css else ""):
         body = _balanced_body(text, m.end())
-        found += [f"absolute-url {h.group(1).lower()}"
+        found += [_url_finding(h.group(1))
                   for h in re.finditer(r"[\"']\s*" + URL_HOST, body) if keep(h, body)]
     return found
 
@@ -2768,13 +2780,40 @@ def _srcset_urls(text):
     for m in SRCSET.finditer(text):
         raw = next(g for g in m.groups() if g is not None)
         value = _html_unescape(raw)
-        for candidate in value.split(","):
+        for candidate in _srcset_candidates(value):
             # A URL parser drops leading C0 controls and spaces from each candidate (Codex security
             # review on #33, 1430e3c).
             host = re.match(r"[\x00-\x20]*" + URL_HOST, candidate)
             if host:
-                found.append(f"absolute-url {host.group(1).lower()}")
+                found.append(_url_finding(host.group(1)))
     return found
+
+
+def _srcset_candidates(value):
+    """Each candidate URL in a srcset value, as HTML's srcset parser reads it: whitespace and commas
+    are skipped, the URL runs to ASCII whitespace, and commas ending it are dropped; otherwise the
+    descriptors run to the next comma outside parentheses. A comma inside a URL stays part of it
+    (/preview?labels=small,//large.png 2x is one relative URL; Copilot on #33, c6c400b)."""
+    space, i, n, urls = " \t\n\f\r", 0, len(value), []
+    while i < n:
+        while i < n and (value[i] in space or value[i] == ","):
+            i += 1
+        start = i
+        while i < n and value[i] not in space:
+            i += 1
+        url = value[start:i]
+        if not url:
+            break
+        if url.endswith(","):
+            urls.append(url.rstrip(","))
+            continue
+        urls.append(url)
+        depth = 0
+        while i < n and not (value[i] == "," and depth == 0):
+            depth += value[i] == "("
+            depth -= value[i] == ")" and depth > 0
+            i += 1
+    return urls
 
 
 def _ping_urls(text):
@@ -2787,7 +2826,7 @@ def _ping_urls(text):
         for token in _html_unescape(raw).split():
             host = re.match(URL_HOST, token.strip(URL_STRIP))
             if host:
-                found.append(f"absolute-url {host.group(1).lower()}")
+                found.append(_url_finding(host.group(1)))
     return found
 
 
@@ -4631,12 +4670,14 @@ def _import_map_urls(text, textarea=True, same_origin=False, depth=0, entities=N
                         stack += item
                     elif isinstance(item, str):
                         values.append(item)
-            except ValueError:
+            except (ValueError, RecursionError):
+                # A map nested past json's recursion limit is still read, string by string, so it
+                # neither aborts the run nor hides a target (Copilot on #33, c6c400b).
                 values = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', body)]
             for value in values:
                 host = re.match(URL_HOST, re.sub(r"[\t\n\r]", "", value).strip(URL_STRIP))
                 if host:
-                    found.append(f"absolute-url {host.group(1).lower()}")
+                    found.append(_url_finding(host.group(1)))
                 doc = _data_url_document(value, None, html=False)
                 if doc is None:
                     continue
@@ -4674,7 +4715,7 @@ def _meta_refresh_urls(text, rcdata=False, textarea=True):
         url = re.sub(r"[\t\n\r]", "", target.group(1)) if target else ""
         host = url and re.match(r"[\x00-\x20]*" + URL_HOST, url)
         if host:
-            found.append(f"absolute-url {host.group(1).lower()}")
+            found.append(_url_finding(host.group(1)))
     return found
 
 
@@ -4808,7 +4849,10 @@ def offline_promise(root, config, policy):
         if Path(value).is_absolute():
             raise KitError("offline-promise paths must be relative")
         top = within(root, value)
-        if (root / value).is_symlink():
+        # A link anywhere along the configured path, not only at its end (link/sub; Copilot on #33,
+        # c6c400b): its target is scanned under another name, so allow lines wouldn't match.
+        parts = Path(value).parts
+        if any((root.joinpath(*parts[:k])).is_symlink() for k in range(1, len(parts) + 1)):
             findings.append((value, "symlink"))
             continue
         if not top.exists():
@@ -4816,7 +4860,13 @@ def offline_promise(root, config, policy):
         if top.is_file():
             files.append(top)
             continue
-        for folder, dirs, names in os.walk(top):
+        def unreadable(error):
+            # os.walk skips a folder it can't list; a partial scan must not pass (Copilot on #33,
+            # c6c400b).
+            where = Path(error.filename or top)
+            where = where.relative_to(root).as_posix() if where.is_relative_to(root) else value
+            raise KitError(f"offline-promise can't read {where}: {error.strerror or error}")
+        for folder, dirs, names in os.walk(top, onerror=unreadable):
             for name in sorted(dirs + names):
                 path = Path(folder) / name
                 if path.is_symlink():
@@ -4832,6 +4882,17 @@ def offline_promise(root, config, policy):
         codec = next((c for bom, c in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
                       if raw.startswith(bom)), "utf-8")
         return raw.decode(codec, errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    def read_python(path):
+        # Python's own rule: a BOM or a coding declaration in the first two lines (Copilot on #33,
+        # c6c400b). An unknown or conflicting declaration falls back to UTF-8, which then fails
+        # closed in the parser rather than being guessed.
+        try:
+            with open(path, "rb") as handle:
+                codec = tokenize.detect_encoding(handle.readline)[0]
+            raw = path.read_bytes()
+            return raw.decode(codec, errors="replace").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        except (SyntaxError, LookupError):
+            return read(path)
     scanned = 0
     for path in sorted(set(files)):
         rel = path.relative_to(root).as_posix()
@@ -4843,7 +4904,7 @@ def offline_promise(root, config, policy):
                 continue
         if lower.endswith(".py"):
             # Python that writes HTML (Fathom's reports) carries its resource URLs in strings.
-            text = read(path)
+            text = read_python(path)
             found = _offline_python(text) + _absolute_urls(text)
         elif lower.endswith(OFFLINE_JS_EXT) or lower.endswith(OFFLINE_MARKUP_EXT):
             text = read(path)

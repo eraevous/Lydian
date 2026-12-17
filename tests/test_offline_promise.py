@@ -3485,3 +3485,117 @@ class OfflinePromise(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CopilotReview6392156537(unittest.TestCase):
+    """Copilot's review of c6c400b (review 6392156537): each finding's must-flag cases and decoys."""
+    setUp, write, run_module, flags, clean = (OfflinePromise.setUp, OfflinePromise.write, OfflinePromise.run_module,
+                                              OfflinePromise.flags, OfflinePromise.clean)
+
+    def test_url_credentials_never_reach_the_report(self):
+        # 4962859452: the userinfo before "@" is a secret; the finding names only the host.
+        for rel, text in [("src/i.html", '<img src="https://alice:s3cret@evil.example/x.png">'),
+                          ("src/s.css", "a{background:url(https://tok3n@evil.example/a.png)}"),
+                          ("src/i.html", '<img srcset="https://bob:pw@evil.example/a.png 2x">'),
+                          ("src/a.py", "HTML = '<script src=\"//u:p@evil.example/x.js\"></script>'\n")]:
+            with self.subTest(text=text):
+                message = self.flags(rel, text, "absolute-url evil.example")
+                for secret in ("s3cret", "alice", "tok3n", "bob", "pw@", "u:p"):
+                    self.assertNotIn(secret, message)
+                (self.repo / rel).unlink()
+
+    def test_url_credentials_do_not_change_the_allow_match(self):
+        self.write("src/i.html", '<img src="https://alice:s3cret@evil.example/x.png">')
+        self.config["allow"] = [{"path": "src/i.html", "match": "absolute-url evil.example", "reason": "test"}]
+        self.assertEqual(self.run_module(), 1)
+
+    def test_css_comments_before_an_import_url_are_skipped(self):
+        # 4962859789: a comment (or nothing) between @import and the quoted URL is valid CSS.
+        for text in ["@import /* c */ 'https://evil.example/s.css';",
+                     "@import/**/'https://evil.example/s.css';",
+                     "@import\"https://evil.example/s.css\";",
+                     "@import /*a*/ /*b*/ url('https://evil.example/s.css');",
+                     "@import url(/* c */ 'https://evil.example/s.css');"]:
+            with self.subTest(text=text):
+                self.flags("src/s.css", text, "absolute-url evil.example")
+
+    def test_css_comment_decoys_pass(self):
+        self.assertEqual(self.clean("src/s.css", "@import /* https://evil.example/ */ 'local.css';\n"), 1)
+
+    def test_same_origin_fetch_allows_an_ordinary_space(self):
+        # 4962859698: the browser encodes the space; the request stays on this origin.
+        self.config["same_origin_fetch"] = True
+        self.assertEqual(self.clean("src/app.js", "fetch('/api/weekly report');\nfetch(' /api/x');\n"), 1)
+        for arg in ("' //evil.example/x'", "'/\\t/evil.example'", "'\\x01//evil.example'", "' https://evil.example'"):
+            with self.subTest(arg=arg):
+                self.flags("src/app.js", f"fetch({arg});\n", "fetch")
+
+    def test_srcset_commas_inside_a_url_are_part_of_it(self):
+        # 4962859859: a candidate's URL runs to ASCII whitespace; a comma inside it doesn't split.
+        self.assertEqual(self.clean("src/i.html", '<img srcset="/preview?labels=small,//large.png 2x">'), 1)
+        self.assertEqual(self.clean("src/i.html", '<img srcset="/a.png 1x,/b,//c.png 2x">'), 1)
+        # No whitespace, so one relative URL: the browser requests "/a.png,https://..." on this origin.
+        self.assertEqual(self.clean("src/i.html", '<img srcset="/a.png,https://evil.example/b.png">'), 1)
+        for value in ["/a.png 1x, //evil.example/b.png 2x", "/a.png 1x,//evil.example/b.png 2x",
+                      "//evil.example/a.png,/b.png 2x",
+                      "/a.png 1x ,\t//evil.example/b.png"]:
+            with self.subTest(value=value):
+                self.flags("src/i.html", f'<img srcset="{value}">', "absolute-url evil.example")
+
+    def test_python_source_encoding_declarations_are_honoured(self):
+        # 4962860212: a Latin-1 file with a coding cookie is ordinary Python.
+        path = self.repo / "src/a.py"
+        path.write_bytes("# -*- coding: latin-1 -*-\ncaf\xe9 = 1\n".encode("latin-1"))
+        self.assertEqual(self.run_module(), 1)
+        path.write_bytes("# -*- coding: latin-1 -*-\nimport socket\ncaf\xe9 = 1\n".encode("latin-1"))
+        with self.assertRaises(kit.KitError) as caught:
+            self.run_module()
+        self.assertIn("socket", str(caught.exception))
+
+    def test_a_deeply_nested_import_map_still_reports(self):
+        # 4962860000: json.loads raises RecursionError; the map's strings are still read.
+        deep = "[" * 100000 + '"https://evil.example/x.js"' + "]" * 100000
+        self.flags("src/i.html", '<script type="importmap">{"imports": {"a": ' + deep + '}}</script>',
+                   "absolute-url evil.example")
+        self.assertEqual(self.clean("src/i.html", '<script type="importmap">{"imports": {"a": ' +
+                                    "[" * 100000 + '"/x.js"' + "]" * 100000 + '}}</script>'), 1)
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_a_symlink_inside_a_configured_path_is_reported(self):
+        # 4962860078: a link in the middle of a configured path, not only at its end.
+        (self.repo / "real" / "sub").mkdir(parents=True)
+        (self.repo / "real" / "sub" / "a.js").write_text("fetch('https://evil.example')\n")
+        (self.repo / "link").symlink_to(self.repo / "real")
+        self.config["paths"] = ["link/sub"]
+        self.flags("src/x.js", "", "link/sub: symlink")
+        self.config["paths"] = ["real/sub"]
+        self.flags("src/x.js", "", "real/sub/a.js: fetch")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "permissions")
+    def test_an_unreadable_directory_fails_the_module(self):
+        # 4962860150: os.walk would skip it silently; a sibling file then made the scan look whole.
+        self.write("src/ok.js", "const a = 1;\n")
+        hidden = self.repo / "src" / "hidden"
+        hidden.mkdir()
+        (hidden / "a.js").write_text("fetch('https://evil.example')\n")
+        hidden.chmod(0)
+        self.addCleanup(hidden.chmod, 0o755)
+        with self.assertRaises(kit.KitError) as caught:
+            self.run_module()
+        self.assertIn("src/hidden", str(caught.exception))
+
+    def test_an_unreadable_directory_fails_the_module_via_walk_error(self):
+        # Same as above, independent of the user (CI may run as root): os.walk's error is raised.
+        self.write("src/ok.js", "const a = 1;\n")
+        real = kit.os.walk
+        def walk(top, *a, onerror=None, **k):
+            if onerror:
+                onerror(PermissionError(13, "Permission denied", str(Path(top) / "hidden")))
+            return real(top, *a, onerror=onerror, **k)
+        kit.os.walk = walk
+        try:
+            with self.assertRaises(kit.KitError) as caught:
+                self.run_module()
+        finally:
+            kit.os.walk = real
+        self.assertIn("src/hidden", str(caught.exception))
