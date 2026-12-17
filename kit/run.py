@@ -2356,10 +2356,25 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 
 
-def _url_finding(authority):
-    """The finding for a URL_HOST authority: the host (and port) only. Userinfo before the last "@"
+# What may still follow URL_HOST's match inside a URL's userinfo: URL_HOST stops at ")" and quotes,
+# which a URL parser keeps in userinfo (https://alice:secret)rest@evil.example; Codex on #33, 8094a5a).
+# The run ends where an authority must (/ \ ? #), at whitespace, or at characters ordinary markup and
+# minified CSS put right after a URL (<a href="https://x">@me, url(https://x)}@media, ",").
+_USERINFO_TAIL = re.compile(r"[^/\\?#\s<>;,{}]{0,512}")
+
+
+def _url_finding(match, group=1):
+    """The finding for a URL_HOST match: the host (and port) only. Userinfo before the last "@"
     is a credential, and findings are printed to the Actions log and job summary, so it is dropped
-    here, before reporting or matching an allow line (Copilot on #33, c6c400b)."""
+    here, before reporting or matching an allow line (Copilot on #33, c6c400b). When an "@" follows
+    the match in the same authority run, the matched text may be part of a credential: only what
+    follows that run's last "@" is named, marked "userinfo@", so it can't match a plain host's allow
+    line (fails closed) and prints nothing before the "@"."""
+    authority = match.group(group)
+    tail = _USERINFO_TAIL.match(match.string, match.end(group)).group(0)
+    if "@" in tail:
+        host = re.match(r"[^/\\\"'`\s>?#)]*", tail.rpartition("@")[2]).group(0)
+        return f"absolute-url userinfo@{host.lower()}"
     return f"absolute-url {authority.rpartition('@')[2].lower()}"
 # srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
@@ -2760,12 +2775,12 @@ def _absolute_urls_raw(text, css, drop_split=False):
         # An @namespace URI is a name, never fetched (@namespace svg url(http://www.w3.org/2000/svg);
         # fresh-context review, HO-LYD-20261202-4P34). Blanked to the same length, so offsets hold.
         text = re.sub(r"(?i)@namespace\b[^;{}]*;", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
-    found = [_url_finding(m.group(1))
+    found = [_url_finding(m)
              for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_LOADER))
              for m in pattern.finditer(text) if keep(m, text)]
     for m in IMAGE_SET.finditer(text if css else ""):
         body = _balanced_body(text, m.end())
-        found += [_url_finding(h.group(1))
+        found += [_url_finding(h)
                   for h in re.finditer(r"[\"']\s*" + URL_HOST, body) if keep(h, body)]
     return found
 
@@ -2785,7 +2800,7 @@ def _srcset_urls(text):
             # review on #33, 1430e3c).
             host = re.match(r"[\x00-\x20]*" + URL_HOST, candidate)
             if host:
-                found.append(_url_finding(host.group(1)))
+                found.append(_url_finding(host))
     return found
 
 
@@ -2826,7 +2841,7 @@ def _ping_urls(text):
         for token in _html_unescape(raw).split():
             host = re.match(URL_HOST, token.strip(URL_STRIP))
             if host:
-                found.append(_url_finding(host.group(1)))
+                found.append(_url_finding(host))
     return found
 
 
@@ -2901,12 +2916,63 @@ def _bracket_closes(code):
     return closes
 
 
+_GLOBAL_NAMES = {"window", "self", "globalThis", "global", "top", "parent", "frames"}
+PAREN_FETCH_TAIL = re.compile(r"\)(?:\s*\??\.\s*(?:window|self|globalThis|global|top|parent|frames))*"
+                              r"\s*\??\.\s*fetch(?![" + JS_ID + r"])")
+JS_ID_CHAR = re.compile("[" + JS_ID + "]")
+PAREN_GLOBAL_LOOKBACK = 2000
+
+
+def _paren_global_fetch(code):
+    """(globalThis).fetch, ((window)).fetch, (window.self).fetch, (0, window).fetch: from each ")"
+    before a .fetch, walk back over parentheses, dots and whitespace; a global name in that run
+    makes the receiver global (Codex security review on #33, 8094a5a). Whatever precedes the run
+    (a call's arguments too) still counts, which can only flag, never hide. Bounded per reference,
+    so a long run costs linear time; past the bound it fails closed."""
+    for m in PAREN_FETCH_TAIL.finditer(code):
+        i = m.start()
+        while i >= 0:
+            if m.start() - i > PAREN_GLOBAL_LOOKBACK:
+                return True
+            c = code[i]
+            if c in "().?" or c.isspace():
+                i -= 1
+            elif JS_ID_CHAR.match(c):
+                j = i
+                while j >= 0 and JS_ID_CHAR.match(code[j]):
+                    j -= 1
+                if code[j + 1:i + 1] not in _GLOBAL_NAMES:
+                    break
+                return True
+            else:
+                break
+    return False
+
+
 OPTIONAL_CHAIN = re.compile(r"\?\.(?!\d)")
 METHOD_MODIFIER = re.compile(
     r"(?<![\w$.])(?:async|public|private|protected|static|readonly|abstract|override|get|set)\Z")
 OPTIONAL_PAREN = re.compile(r"fetch\s*(?:\?\s*)?\(")
 BODY_ON_LINE = re.compile(r"[ \t]*\{")
 TYPE_AFTER = re.compile(r"\s*:")
+
+
+MEMBER_LIST_LOOKBACK = 400
+NOT_A_MEMBER_LIST = re.compile(r"(?<![\w$])case(?![\w$])|(?<!\?)\?(?![.?])")
+
+
+def _member_list(code, j):
+    """Whether the "," or "*" at j can begin a class, object or interface member: the text back to
+    the nearest "{", "}", ";" or ":" holds no "case" and no conditional "?". So case 0, fetch(u):
+    and ok ? 2 * fetch(u) : 0 stay calls (Copilot on #33, c6c400b), while { a: x?.y, fetch(id) {} }
+    and interface { a: string, fetch(id): T } stay members. Bounded, so each reference costs only
+    its neighbourhood; past the bound it isn't a member, which can only flag, never hide."""
+    k = j - 1
+    while k >= 0 and j - k <= MEMBER_LIST_LOOKBACK and code[k] not in "{};:":
+        k -= 1
+    if k >= 0 and j - k > MEMBER_LIST_LOOKBACK:
+        return False
+    return not NOT_A_MEMBER_LIST.search(code, k + 1, j)
 
 
 def _method_definition(code, start, closes=None):
@@ -2928,6 +2994,8 @@ def _method_definition(code, start, closes=None):
         j -= 1
     member = j < 0 or code[j] in "{};,*" or METHOD_MODIFIER.search(code[max(0, j - 15):j + 1])
     if not member:
+        return False
+    if code[j] in ",*" and not _member_list(code, j):
         return False
     if closes is None:
         closes = _paren_closes(code)
@@ -2983,6 +3051,11 @@ def _offline_script(text, same_origin, html=False, ts=False):
     # (Codex security review on #33, 2367ade). Strings, comments and regexes are already gone.
     if re.search(r"\\u(?:[0-9A-Fa-f]{4}|\{)", code):
         found.append("escaped identifier (fails closed)")
+    # (globalThis).fetch(...), ((window)).fetch and (window.self).fetch: parentheses around a global
+    # receiver are transparent (Codex security review on #33, 8094a5a). Always flagged; whatever
+    # precedes the "(" (a call's arguments too), which can only flag, never hide.
+    if _paren_global_fetch(code):
+        found.append("fetch")
     # (fetch)(...) and (globalThis.fetch)(...): grouping leaves a direct call (Codex security review
     # on #33). Always flagged, same_origin_fetch or not.
     if re.search(r"\(\s*(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*\)\s*(?:\?\.\s*)?\(", code):
@@ -4673,11 +4746,18 @@ def _import_map_urls(text, textarea=True, same_origin=False, depth=0, entities=N
             except (ValueError, RecursionError):
                 # A map nested past json's recursion limit is still read, string by string, so it
                 # neither aborts the run nor hides a target (Copilot on #33, c6c400b).
-                values = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', body)]
+                # Each string's JSON escapes are decoded as the browser decodes them ("\u0068ttps:";
+                # Codex on #33, 8094a5a); one that won't decode is read as written.
+                values = []
+                for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', body):
+                    try:
+                        values.append(json.loads(f'"{m.group(1)}"'))
+                    except ValueError:
+                        values.append(m.group(1))
             for value in values:
                 host = re.match(URL_HOST, re.sub(r"[\t\n\r]", "", value).strip(URL_STRIP))
                 if host:
-                    found.append(_url_finding(host.group(1)))
+                    found.append(_url_finding(host))
                 doc = _data_url_document(value, None, html=False)
                 if doc is None:
                     continue
@@ -4715,7 +4795,7 @@ def _meta_refresh_urls(text, rcdata=False, textarea=True):
         url = re.sub(r"[\t\n\r]", "", target.group(1)) if target else ""
         host = url and re.match(r"[\x00-\x20]*" + URL_HOST, url)
         if host:
-            found.append(_url_finding(host.group(1)))
+            found.append(_url_finding(host))
     return found
 
 

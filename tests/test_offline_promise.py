@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 import urllib.parse
 
@@ -3599,3 +3600,94 @@ class CopilotReview6392156537(unittest.TestCase):
         finally:
             kit.os.walk = real
         self.assertIn("src/hidden", str(caught.exception))
+
+
+class CodexReview8094a5a(unittest.TestCase):
+    """Codex's code and security reviews of 8094a5a, and Copilot's 4962859549 on c6c400b: each
+    finding's must-flag cases and decoys."""
+    setUp, write, run_module, flags, clean = (OfflinePromise.setUp, OfflinePromise.write, OfflinePromise.run_module,
+                                              OfflinePromise.flags, OfflinePromise.clean)
+
+    def test_credentials_past_a_parenthesis_or_quote_never_reach_the_report(self):
+        # 4966270336: URL_HOST stops at ")" (and quotes), which userinfo may hold.
+        for rel, text in [("src/i.html", '<img src="https://alice:secret)rest@evil.example/x">'),
+                          ("src/i.html", "<img src=\"https://alice:se'cret@evil.example/x\">"),
+                          ("src/s.css", "a{background:url('https://alice:secret)rest@evil.example/a.png')}"),
+                          ("src/app.js", "import x from 'https://tok)en@evil.example/x.js';\n")]:
+            with self.subTest(text=text):
+                message = self.flags(rel, text, "absolute-url userinfo@evil.example")
+                for secret in ("alice", "secret", "se'", "tok"):
+                    self.assertNotIn(secret, message)
+                (self.repo / rel).unlink()
+
+    def test_credential_decoys_keep_their_host(self):
+        # Minified CSS and a link whose text starts with "@" name the URL's own host, as before.
+        for rel, text in [("src/s.css", "a{background:url(https://cdn.example)}@media print{a{color:red}}"),
+                          ("src/s.css", "a{background:url(https://cdn.example);}@font-face{x:y}"),
+                          ("src/i.html", '<a href="https://cdn.example">@me</a>'),
+                          ("src/i.html", '<img src="https://cdn.example" alt="@me">')]:
+            with self.subTest(text=text):
+                message = self.flags(rel, text, "absolute-url cdn.example")
+                self.assertNotIn("userinfo", message)
+                (self.repo / rel).unlink()
+
+    def test_deep_import_map_strings_are_json_decoded(self):
+        # 4966270349: the fallback reads each string as the browser decodes it.
+        deep = "[" * 10000 + "]" * 10000
+        for target in ("\\u0068ttps://evil.example/x.js", "https:\\/\\/evil.example/x.js", "\\/\\/evil.example/x.js"):
+            with self.subTest(target=target):
+                self.flags("src/i.html", '<script type="importmap">{"imports": {"x": "' + target + '"}, "z": '
+                           + deep + '}</script><script type="module">import "x";</script>',
+                           "absolute-url evil.example")
+        self.assertEqual(self.clean("src/i.html", '<script type="importmap">{"imports": {"x": "\\u002fx.js"}, "z": '
+                                    + deep + '}</script>'), 1)
+
+    def test_parenthesized_global_receivers_fail(self):
+        # 4966360919: parentheses around a global receiver are transparent.
+        for rel, text in [("src/app.js", "(globalThis).fetch('https://evil.example');\n"),
+                          ("src/app.js", "(window).fetch(u);\n"),
+                          ("src/app.js", "((self)).fetch(u);\n"),
+                          ("src/app.js", "( window.self ).fetch(u);\n"),
+                          ("src/app.js", "(window).self.fetch(u);\n"),
+                          ("src/app.js", "(window)?.fetch?.(u);\n"),
+                          ("src/app.js", "const f = (globalThis).fetch;\n"),
+                          ("src/app.ts", "(globalThis as any).x; (window).fetch(u as string);\n"),
+                          ("src/i.html", '<button onclick="(window).fetch(u)">x</button>')]:
+            with self.subTest(text=text):
+                self.flags(rel, text, "fetch")
+                (self.repo / rel).unlink()
+
+    def test_parenthesized_receiver_decoys_pass(self):
+        self.assertEqual(self.clean("src/app.js", "(api).fetch(u);\n(this.store).fetch();\n(windows).fetch(u);\n"
+                                    "(window).location.reload();\n(window.repo).fetch(u);\n"), 1)
+
+    def test_parenthesized_global_receivers_stay_linear(self):
+        def cost(n):
+            text = "(" * n + "window" + " )" * n + ".x;\n" + ("(api" + " )" * 50 + ".fetch(u);\n") * (n // 10)
+            start = time.perf_counter()
+            kit._offline_web(text, False, False, None, False)
+            return time.perf_counter() - start
+        small, large = cost(2000), cost(8000)
+        self.assertLess(large, max(small * 12, 0.5))
+
+    def test_a_conditional_or_case_fetch_is_a_call(self):
+        # Copilot 4962859549: "*" and "," start a member only in a member list.
+        for text in ["const r = ok ? 2 * fetch(u) : 0;\n",
+                     "switch (x) { case 0, fetch(u): break; }\n",
+                     "const r = ok ? a * fetch(u) : 0;\n",
+                     "x = { a: c ? 2 * fetch(u) : 3 };\n"]:
+            with self.subTest(text=text):
+                self.flags("src/app.js", text, "fetch")
+        self.flags("src/app.ts", "const r = ok ? 2 * fetch(u) : 0;\n", "fetch")
+
+    def test_member_decoys_still_pass(self):
+        for rel, text in [("src/app.js", "class R { a() {} *fetch(id) { yield id; } }\n"),
+                          ("src/app.js", "const o = { a: x?.y, fetch(id) { return id; } };\n"),
+                          ("src/app.js", "const o = { a: x ?? y, *fetch(id) { yield id; } };\n"),
+                          ("src/app.js", "const o = { a: c ? 1 : 2, fetch(id) { return id; } };\n"),
+                          ("src/app.ts", "interface I { a: string, fetch(id: string): Promise<T>; }\n"),
+                          ("src/app.ts", "type T = { a(): void, fetch(id): R };\n"),
+                          ("src/app.ts", "class R { static *fetch(id): Generator<number> { yield 1; } }\n")]:
+            with self.subTest(text=text):
+                self.assertEqual(self.clean(rel, text), 1)
+                (self.repo / rel).unlink()
