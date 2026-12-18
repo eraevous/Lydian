@@ -2404,6 +2404,20 @@ _URL_LEAD = re.compile(r"(?i)(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})$")
 _HOST_AND_PORT = re.compile(r"(?:\[[^\]]*\])?[^:]*(?::(?:\d*(?!\w)|\$?\{|%[sd(]|<).*)?$", re.S)
 
 
+# A character reference or a string escape left in an authority: it may spell the "@" that makes what
+# precedes it a credential (alice:1234)&#64;host, alice:1234\x40host), so nothing is named. An escaped
+# quote, line break, "." or "/" can't (Codex on #33, 3009ea8).
+_STRING_ESCAPE = re.compile(r"%40|\\(?:[0-9A-Fa-fxu\\&]|\Z)")
+_ENCODED = re.compile(r"&(?:#|\w)|" + _STRING_ESCAPE.pattern)
+# Spellings of "@" in HTML and in a JS string.
+_JS_AT = re.compile(r"\\(?:x40|u0040|u\{0*40\}|100)")
+_AT_REFERENCE = re.compile(r"&(?:#0*64(?![0-9])|#[xX]0*40(?![0-9A-Fa-f])|commat;)")
+
+
+def _lead(match, group):
+    return re.match(r"[\w.:-]*", match.group(group)).group(0).lower()
+
+
 def _authority_rest(match, group):
     """What follows a URL_HOST match up to the end of its authority, or None past the bound."""
     text, end = match.string, match.end(group)
@@ -2420,21 +2434,44 @@ def _authority_rest(match, group):
     return None if len(rest) >= _AUTHORITY_LIMIT else rest
 
 
-def _url_finding(match, group=1):
+def _authority(match, group, rest):
+    """The authority as written, with the "#" of a character reference (&#64;) that rest stops at."""
+    end = match.end(group) + len(rest)
+    return match.group(group) + rest + ("#" if match.string[end:end + 1] == "#" else "")
+
+
+def _url_finding(match, group=1, leads=None):
     """The finding for a URL_HOST match: the host (and port) only. Userinfo before the last "@"
     is a credential, and findings are printed to the Actions log and job summary, so it is dropped
     here, before reporting or matching an allow line (Copilot on #33, c6c400b). When an "@" follows
     the match in the same authority, the matched text may be part of a credential: only what
     follows the last "@" is named, marked "userinfo@", so it can't match a plain host's allow
     line (fails closed) and prints nothing before the "@". When the authority's end is out of
-    reach, or what follows its ":" is no port, nothing of it is named."""
+    reach, what follows its ":" is no port, or an encoded character is left in it, nothing of it
+    is named. leads, a set, then takes how such an authority begins, for _without_credentials."""
     host, mark = match.group(group).rpartition("@")[2], ""
     rest = _authority_rest(match, group)
     if rest is not None and "@" in rest:
         host, mark = re.match(r"[^/\\\"'`\s>?#)]*", rest.rpartition("@")[2]).group(0), "userinfo@"
-    if rest is None or not _HOST_AND_PORT.match(host):
+    encoded = rest is not None and _ENCODED.search(_authority(match, group, rest).rpartition("@")[2])
+    if leads is not None and (encoded or mark or "@" in match.group(group)):
+        leads.add(_lead(match, group))
+    if rest is None or encoded or not _HOST_AND_PORT.match(host):
         return "absolute-url userinfo@(unreadable)"
     return f"absolute-url {mark}{host.lower()}"
+def _without_credentials(found, leads):
+    """found, with any plain host that is how a credential begins renamed. One text is read decoded
+    several ways, and a reading that doesn't apply to it can drop the "@" or end the value early
+    (alice:1234\\40 host as JS), so what one reading marks, no other may print."""
+    leads = tuple(lead for lead in leads if lead)
+    def safe(what):
+        host = what.partition("absolute-url ")[2]
+        if not host or host.startswith("userinfo@") or not any(host.startswith(x) or x.startswith(host) for x in leads):
+            return what
+        return "absolute-url userinfo@(unreadable)"
+    return [safe(what) for what in found] if leads else found
+
+
 # srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
 # A framework binding may wrap the value in braces or a second quote (JSX src={'https://x'}, Svelte
@@ -2679,6 +2716,10 @@ def _css_unescape(text):
                   else m.group(2) if m.group(2) is not None else "", text)
 
 
+ENCODED_QUOTE = re.compile(r"&(?:quot;?|apos;|#0*3[49](?![0-9]);?|#[xX]0*2[27](?![0-9A-Fa-f]);?)")
+CSS_ESCAPED_QUOTE = re.compile(r"\\(?:[\"']|0{0,4}2[27](?![0-9A-Fa-f])\s?)")
+
+
 def _absolute_urls(text, depth=0, budget=None):
     # The raw spelling, and the text as an HTML parser and a CSS tokenizer would decode it
     # (https&#58;// and https\3a //; Codex security review on #33).
@@ -2698,7 +2739,7 @@ def _absolute_urls(text, depth=0, budget=None):
     # Codex security review on #33, f8ed6d4), not inside it (ht\x01tps:// is a relative path; Codex
     # on #33, fa8349a): drop them only right after "=", a quote or "url(".
     views += tuple(re.sub(r"((?:=|url\()\s*\\?[\"'`]?)[\x00-\x20\x7f]+", r"\1", v) for v in views)
-    found = []
+    found, leads = [], set()
     # Only inside quoted values: unquoted ones end at whitespace, which must stay a delimiter
     # (<img src=https://x\nalt=y>; Codex on #33, fedda3a).
     def squeeze(v):
@@ -2719,7 +2760,15 @@ def _absolute_urls(text, depth=0, budget=None):
     kinds = [(v, i % 6 >= 3, i % 3 == 0, i % 3 == 1) for i, v in enumerate(views)]
     for view, css, raw, split in dict.fromkeys([(v, css, raw, True) for v, css, raw, _ in kinds]
                                                + [(squeeze(v), css, raw, d) for v, css, raw, d in kinds]):
-        found += [f for f in _absolute_urls_raw(view, css, split) if not (raw and "&" in f)]
+        found += _absolute_urls_raw(view, css, split, raw, leads)
+    # A decoded &quot; looks like the end of a value it sits inside (src="https://alice:1&quot;@host"),
+    # so credentials are read again with encoded quotes standing for themselves. Only those are kept:
+    # in url(&quot;https://host&quot;) the quote is a real end.
+    # A CSS-escaped quote (url('https://alice:1\\'@host')) is the same.
+    held = _html_unescape(ENCODED_QUOTE.sub("\ue000", text))
+    for view, css in ((held, False), (_css_unescape(CSS_ESCAPED_QUOTE.sub("\ue000", held)), True)):
+        if "\ue000" in view:
+            found += [f for f in _absolute_urls_raw(view, css, leads=leads) if "userinfo@" in f]
     # A JS escape in a module specifier ('\x68ttps://...') has no ordinary use: fail closed rather
     # than decode JS strings here (Codex on #33, ae93ceb).
     found += ["escaped module specifier" for _ in ESCAPED_IMPORT.finditer(text)]
@@ -2727,7 +2776,12 @@ def _absolute_urls(text, depth=0, budget=None):
     # (d&#97;ta:, d\61 ta:), which the parser decodes before loading it (Codex on #33, 105f776):
     # its reader takes those decoded views too, with one shared budget.
     sheets = _data_stylesheets(dict.fromkeys((text, decoded, views[3], views[4])), depth, budget, raw=text)
-    return found + _srcset_urls(text) + _ping_urls(text) + sheets
+    # CSS inside a JS string (innerHTML = '<p style="background:url(https://alice:1\\x40host)">'): its
+    # CSS reading drops the backslash, so the "@" is looked for in the spelling JS would decode.
+    for m in ABSOLUTE_CSS.finditer(text):
+        if _JS_AT.search(m.group(1) + (_authority_rest(m, 1) or "")):
+            leads.add(_lead(m, 1))
+    return _without_credentials(found, leads) + _srcset_urls(text) + _ping_urls(text) + sheets
 
 
 DATA_STYLESHEET = re.compile(r"(?i)data:(?:text/css)?(?:;[^,\"'()\s>]*)?,")
@@ -2827,19 +2881,32 @@ def _data_stylesheets(texts, depth=0, budget=None, raw=None):
     return list(dict.fromkeys(found))
 
 
-def _absolute_urls_raw(text, css, drop_split=False):
+def _absolute_urls_raw(text, css, drop_split=False, undecoded=False, leads=None):
     def keep(m, within):
-        return not (drop_split and within[m.end(1):m.end(1) + 1] in ("\t", "\n", "\r"))
+        if drop_split and within[m.end(1):m.end(1) + 1] in ("\t", "\n", "\r"):
+            return False
+        # In a view not HTML-decoded, an authority holding "&" anywhere, not only in the part that
+        # would be named, is left to the decoded views. One whose reference is an "@" is kept, to be
+        # reported as unreadable (alice:1234)&#64;host; Codex on #33, 3009ea8).
+        if not undecoded:
+            return True
+        authority = m.group(1) + (_authority_rest(m, 1) or "")
+        end = m.start(1) + len(authority)
+        if "&" not in authority or _AT_REFERENCE.search(authority + within[end:end + 12]):
+            return True
+        if leads is not None and ("@" in authority or _STRING_ESCAPE.search(authority)):
+            leads.add(_lead(m, 1))
+        return False
     if css:
         # An @namespace URI is a name, never fetched (@namespace svg url(http://www.w3.org/2000/svg);
         # fresh-context review, HO-LYD-20261202-4P34). Blanked to the same length, so offsets hold.
         text = re.sub(r"(?i)@namespace\b[^;{}]*;", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
-    found = [_url_finding(m)
+    found = [_url_finding(m, leads=leads)
              for pattern in ((ABSOLUTE_CSS,) if css else (ABSOLUTE_ATTR, ABSOLUTE_IMPORT, ABSOLUTE_LOADER))
              for m in pattern.finditer(text) if keep(m, text)]
     for m in IMAGE_SET.finditer(text if css else ""):
         body = _balanced_body(text, m.end())
-        found += [_url_finding(h)
+        found += [_url_finding(h, leads=leads)
                   for h in re.finditer(r"[\"']\s*" + URL_HOST, body) if keep(h, body)]
     return found
 
@@ -3046,7 +3113,7 @@ BODY_ON_LINE = re.compile(r"[ \t]*\{")
 TYPE_AFTER = re.compile(r"\s*:")
 
 
-MEMBER_TOKEN = re.compile(r"[()\[\]{}:;,*]|(?<!\?)\?(?![.?])|\?(?=\.\d)|(?<![" + JS_ID + r".#])case(?![" + JS_ID + r"])")
+MEMBER_TOKEN = re.compile(r"[()\[\]{}:;,*]|(?<!\?)\?(?![.?])|\?(?=\.\d)|(?<![" + JS_ID + r".#])(?:case|switch)(?![" + JS_ID + r"])")
 
 
 def _not_members(code):
@@ -3055,17 +3122,28 @@ def _not_members(code):
     ":", or in a conditional between its "?" and ":". So case f({a: 0}), fetch(u): and
     ok ? 2 * fetch(u) : 0 stay calls (Copilot on #33, c6c400b; Codex on #33, 0defa41), while
     { a: x?.y, fetch(id) {} } and interface { a?: string, fetch(id): T } stay members. Each bracket
-    has its own state, so nothing nested hides what encloses it."""
+    has its own state, so nothing nested hides what encloses it. "case" opens a clause only
+    directly inside a switch body, where no member can sit; elsewhere it is a name
+    ({ case() {}, fetch(id) {} }; Codex on #33, 3009ea8)."""
     found, stack = set(), []
     inside, case, conditionals = "", False, 0
+    # A switch head is "switch", "(...)" and "{" with only whitespace between: head holds the step
+    # reached ("switch", then ")") and where it ended.
+    head, head_end = "", 0
     for m in MEMBER_TOKEN.finditer(code):
         c = m.group(0)
+        step = head if head and not code[head_end:m.start()].strip() else ""
+        head = ""
         if c in ("(", "[", "{"):
-            stack.append((inside, case, conditionals))
-            inside, case, conditionals = c, False, 0
+            stack.append((inside, case, conditionals, c == "(" and step == "switch"))
+            inside, case, conditionals = "switch" if c == "{" and step == ")" else c, False, 0
         elif c in (")", "]", "}"):
             if stack:
-                inside, case, conditionals = stack.pop()
+                inside, case, conditionals, switch = stack.pop()
+                if switch:
+                    head, head_end = ")", m.end()
+        elif c == "switch":
+            head, head_end = c, m.end()
         elif c == ";":
             case, conditionals = False, 0
         elif c == "?":
@@ -3076,7 +3154,7 @@ def _not_members(code):
             else:
                 case = False
         elif c == "case":
-            case = True
+            case = inside == "switch"
         elif case or conditionals or inside in ("(", "["):
             found.add(m.start())
     return found
@@ -4880,7 +4958,9 @@ def _import_map_urls(text, textarea=True, same_origin=False, depth=0, entities=N
     return found
 
 
-REFRESH_CONTENT = re.compile(r"(?is)\s*[\d.]+[;,\s]\s*(?:url\s*=\s*)?[\"']?\s*([^\"']*)")
+# An opening quote ends the URL at the same quote; with none, the URL runs to the end, quotes included
+# (0;url=https://alice:1&quot;@host).
+REFRESH_CONTENT = re.compile(r"(?is)\s*[\d.]+[;,\s]\s*(?:url\s*=\s*)?(?:\"([^\"]*)|'([^']*)|(.*))")
 
 
 def _meta_refresh_urls(text, rcdata=False, textarea=True):
@@ -4901,7 +4981,7 @@ def _meta_refresh_urls(text, rcdata=False, textarea=True):
         target = REFRESH_CONTENT.match(attrs.get("content", ""))
         # A URL parser drops tabs and line breaks anywhere in it (h&#9;ttps://, cdn.&#9;example;
         # Codex on #33, b6e734a), so they go before the scheme and host are read.
-        url = re.sub(r"[\t\n\r]", "", target.group(1)) if target else ""
+        url = re.sub(r"[\t\n\r]", "", next(g for g in target.groups() if g is not None)) if target else ""
         host = url and re.match(r"[\x00-\x20]*" + URL_HOST, url)
         if host:
             found.append(_url_finding(host))
@@ -5015,6 +5095,16 @@ def _offline_allow(config, root):
     return entries
 
 
+def _gitlinks(root):
+    """The submodule paths in the checkout's index. CI doesn't fetch submodules, so each is an empty
+    folder there whose code was never read (Codex security review on #33, 3009ea8). Read from the
+    index, not .gitmodules, which a gitlink can lack."""
+    if not (root / ".git").exists():
+        return []   # not a checkout, so there is no index to hold one
+    entries = git_out(root, "ls-files", "--stage", "-z").split(b"\0")
+    return [os.fsdecode(e.split(b"\t", 1)[1]) for e in entries if e.startswith(b"160000 ")]
+
+
 def offline_promise(root, config, policy):
     """Fail when code under the adapter's offline paths makes a network call (handoff
     HO-LYD-20261201-HRJ7). Opt-in: a repository that declares no offline paths is not checked.
@@ -5034,10 +5124,14 @@ def offline_promise(root, config, policy):
         raise KitError("offline-promise same_origin_fetch must be true or false")
     allow = _offline_allow(config, root)
     files, findings = [], []
+    gitlinks = _gitlinks(root)
     for value in paths:
         if Path(value).is_absolute():
             raise KitError("offline-promise paths must be relative")
         top = within(root, value)
+        # A submodule under the path, the path itself, or a folder on the way to it.
+        covered = [link for link in gitlinks if (root / link).is_relative_to(top) or top.is_relative_to(root / link)]
+        findings += [(link, "submodule") for link in covered]
         # A link anywhere along the configured path, not only at its end (link/sub; Copilot on #33,
         # c6c400b): its target is scanned under another name, so allow lines wouldn't match.
         parts = Path(value).parts

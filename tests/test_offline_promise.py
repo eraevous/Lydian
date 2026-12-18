@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
@@ -3893,3 +3894,125 @@ class CodexReview0defa41(unittest.TestCase):
                            ("<!-- <script></script> </script>b", "</script>b"), ("<!-- x --> <script></script>b", "</script>b")]:
             with self.subTest(text=text):
                 self.assertEqual(text[kit._script_data_end(text, 0):], rest)
+
+
+class CodexReview3009ea8(unittest.TestCase):
+    """Codex's code and security reviews of 3009ea8: each finding's must-flag cases, decoys and growth."""
+    setUp, write, run_module, flags, clean = (OfflinePromise.setUp, OfflinePromise.write, OfflinePromise.run_module,
+                                              OfflinePromise.flags, OfflinePromise.clean)
+    grows_linearly = CodexReview0defa41.grows_linearly
+
+    def test_an_encoded_at_sign_never_lets_a_credential_into_the_report(self):
+        # 4971667071 (P1): the raw reading of alice:1234)&#64;host stopped at ")" and printed
+        # "alice:1234", a password of digits that looks like a port.
+        for rel, text in [("src/i.html", '<img src="https://alice:1234)&#64;evil.example/x">'),
+                          ("src/i.html", '<img src="https://alice:1234)&#x40;evil.example/x">'),
+                          ("src/i.html", '<img src="https://alice:1234)&commat;evil.example/x">'),
+                          ("src/i.html", '<img src="https://alice)&#64;evil.example/x">'),
+                          ("src/i.html", '<img src="https://alice:1234&#64;evil.example/x">'),
+                          ("src/i.html", '<a ping="https://alice:1234)&#64;evil.example/x">a</a>'),
+                          ("src/i.html", "<iframe srcdoc=\"<img src='https://alice:1234)&amp;#64;evil.example/x'>\"></iframe>"),
+                          # An encoded or escaped quote is part of the value it sits in.
+                          ("src/i.html", '<img src="https://alice:1234&quot;@evil.example/x">'),
+                          ("src/i.html", '<img src="https://alice:1234&#34;&#64;evil.example/x">'),
+                          ("src/i.html", '<meta http-equiv=refresh content="0;url=https://alice:1234&quot;@evil.example/x">'),
+                          ("src/s.css", "a{background:url('https://alice:1234\\'@evil.example/x')}"),
+                          ("src/s.css", "a{background:url('https://alice:1234)\\40 evil.example/x')}"),
+                          ("src/app.js", "new Worker('https://alice:1234\\x40evil.example/x.js');\n"),
+                          ("src/app.js", "new Worker('https://alice:1234)\\u0040evil.example/x.js');\n"),
+                          ("src/app.js", "new Worker('https://a@alice:1234\\u{40}evil.example/x.js');\n"),
+                          ("src/app.js", "e.innerHTML = '<p style=\"background:url(https://alice\\x40evil.example/x)\">';\n")]:
+            with self.subTest(text=text):
+                message = self.flags(rel, text, "absolute-url ")
+                for secret in ("alice", "1234"):
+                    self.assertNotIn(secret, message)
+                (self.repo / rel).unlink()
+
+    def test_encoded_decoys_keep_their_host(self):
+        for rel, text in [("src/i.html", '<img src="https://cdn&#46;example/x">'),
+                          ("src/i.html", '<p style="background:url(&quot;https://cdn.example&quot;)">@me</p>'),
+                          ("src/i.html", '<a href="https://cdn.example">&#64;me</a>'),
+                          ("src/i.html", '<a href="https://cdn.example/&#64;me">me</a>'),
+                          ("src/i.html", '<meta http-equiv=refresh content="0;url=\'https://cdn.example\'">'),
+                          ("src/s.css", "a{background:url(https://cdn\\.example/x)}"),
+                          ("src/app.js", "e.innerHTML = '<img src=\\'https://cdn.example\\'>\\n@me';\n")]:
+            with self.subTest(text=text):
+                message = self.flags(rel, text, "absolute-url cdn.example")
+                self.assertNotIn("userinfo", message)
+                (self.repo / rel).unlink()
+
+    def test_a_credential_does_not_rename_another_host(self):
+        message = self.flags("src/i.html", '<img src="https://alice:1234)&#64;evil.example/x"><img src="http://localhost:8000/x">',
+                             "absolute-url localhost:8000", "absolute-url userinfo@")
+        self.assertNotIn("alice", message)
+
+    def test_a_method_named_case_is_not_a_switch_label(self):
+        # 4971667085: only a switch body holds case clauses.
+        for rel, text in [("src/app.js", "const obj = { case() {}, fetch(id) { return id; } };\n"),
+                          ("src/app.js", "const obj = { case(a) { return a; }, b: 1, fetch(id) { return id; } };\n"),
+                          ("src/app.js", "const obj = { async case() {}, fetch(id) { return id; } };\n"),
+                          ("src/app.js", "class R { case() {} *fetch(id) { yield id; } }\n"),
+                          ("src/app.js", "const obj = { switch(x) { return x; }, case() {}, fetch(id) { return id; } };\n"),
+                          ("src/app.js", "switch (x) { case 0: o = { case() {}, fetch(id) { return id; } }; }\n"),
+                          ("src/app.ts", "interface I { case(): void, fetch(id): T }\n")]:
+            with self.subTest(text=text):
+                self.assertEqual(self.clean(rel, text), 1)
+                (self.repo / rel).unlink()
+
+    def test_switch_labels_are_still_calls(self):
+        for text in ["switch (x) { case 0, fetch(u): break; }\n", "switch (x) { case (0), fetch(u): break; }\n",
+                     "switch(f(x)) /* c */ {\n  case 1: y(); break;\n  case 0, fetch(u): { break; } }\n",
+                     "switch // c\n (x) { default: case 0, fetch(u): break; }\n",
+                     "switch (x) { case 0: switch (y) { case 1, fetch(u): break; } }\n",
+                     "switch (x) { case 0: { z(); } case 1, fetch(u): break; }\n"]:
+            with self.subTest(text=text):
+                self.flags("src/app.js", text, "fetch")
+
+    def test_switches_and_references_stay_linear(self):
+        self.grows_linearly(lambda n: kit._offline_script("switch (x) { case 0: fetch(u); }\n" * n, False), 500)
+        self.grows_linearly(lambda n: kit._offline_script("switch " + " " * n + "(x) { case 0: fetch(u); }", False), 4000)
+        self.grows_linearly(lambda n: kit._absolute_urls('<img src="https://a' + "&#46;b" * n + '">'), 500)
+        self.grows_linearly(lambda n: kit._absolute_urls('<img src="https://a:1&quot;@b.example/">' * n), 200)
+
+    # --- 4971719640 (security): gitlinks -------------------------------------------------------
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+
+    def gitlink(self, rel):
+        (self.repo / rel).mkdir(parents=True, exist_ok=True)
+        self.git("update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + "," + rel)
+
+    def test_a_submodule_under_an_offline_path_fails(self):
+        self.git("init", "-q")
+        self.write("src/a.py", "x = 1\n")
+        self.assertEqual(self.run_module(), 1)
+        self.gitlink("src/vendor/sub dir")
+        with self.assertRaisesRegex(kit.KitError, "src/vendor/sub dir: submodule"):
+            self.run_module()
+        # One allow line clears it, as for any other finding.
+        self.config["allow"] = [{"path": "src/vendor/sub dir", "match": "submodule", "reason": "data only"}]
+        self.assertEqual(self.run_module(), 1)
+
+    def test_a_configured_path_that_is_or_is_inside_a_submodule_fails(self):
+        self.git("init", "-q")
+        self.gitlink("src/sub")
+        self.write("src/sub/lib/a.py", "x = 1\n")
+        for path in ("src/sub", "src/sub/lib"):
+            with self.subTest(path=path):
+                self.config["paths"] = [path]
+                with self.assertRaisesRegex(kit.KitError, "src/sub: submodule"):
+                    self.run_module()
+
+    def test_a_submodule_elsewhere_passes(self):
+        self.git("init", "-q")
+        self.write("src/a.py", "x = 1\n")
+        self.gitlink("src2/sub")
+        self.assertEqual(self.run_module(), 1)
+
+    def test_an_unreadable_index_fails_closed(self):
+        self.git("init", "-q")
+        self.write("src/a.py", "x = 1\n")
+        (self.repo / ".git/index").write_bytes(b"not an index")
+        with self.assertRaisesRegex(kit.KitError, "git ls-files failed"):
+            self.run_module()
