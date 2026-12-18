@@ -17,6 +17,7 @@ import bisect
 import glob
 import hashlib
 import html
+import io
 import json
 import os
 import posixpath
@@ -890,7 +891,32 @@ def _matching_open(text, close, floor=0):
     return -1
 
 
-GLOBAL_THIS_FETCH = re.compile(r"(?<![" + JS_ID + r".])this\s*(?:\?\.|\.)\s*fetch(?![" + JS_ID + r"])|[{}]")
+# this.fetch, (this).fetch and this.window.fetch: group 1 is what parentheses follow "this".
+GLOBAL_THIS_FETCH = re.compile(r"(?<![" + JS_ID + r".])this([\s)]*)\??\.\s*(?:(?:window|self|globalThis|top|parent|frames)"
+                               r"\s*\??\.\s*)*fetch(?![" + JS_ID + r"])|[{}]")
+FETCH_LITERAL = re.compile(r"(\s*(?:\?\.\s*)?\(\s*\"([0-9a-f]{8})\"\s*([,)+]))")
+
+
+def _grouped_this(code, m, opener):
+    """Whether the parentheses closed after "this" only group it: ((this)).fetch and (0, this).fetch,
+    not wrap(this).fetch, whose receiver is the call's result (Codex security review on #33,
+    0defa41). An unmatched ")" counts as grouping: in doubt, flag."""
+    for k in range(m.start(1), m.end(1)):
+        if code[k] != ")" or k not in opener:
+            continue
+        head = code[max(0, opener[k] - 256):opener[k]].rstrip()
+        word = _trailing_word(head)
+        close = opener[k] - 1
+        while close >= 0 and code[close].isspace():
+            close -= 1
+        if head.endswith(")") and close in opener:
+            # if (ready) (this).fetch(u): the condition's ")" calls nothing.
+            control = _trailing_word(code[max(0, opener[close] - 256):opener[close]].rstrip())
+            if control and control.group(0) in CONTROL_HEAD:
+                continue
+        if head.endswith((")", "]")) or word and word.group(0) not in REGEX_KEYWORDS + REGEX_STATEMENT_KEYWORDS:
+            return False
+    return True
 
 
 # A word that can't end a field initializer: the expression continues past a line break after it.
@@ -974,14 +1000,16 @@ CLASS_HEAD = re.compile(r"(?<![" + JS_ID + r".])class(?![" + JS_ID + r"])(?:\s+(
                         JS_ID + r"\\]+)?(?:\s+extends(?![" + JS_ID + r"])[^;{}]*)?\s*$")
 
 
-def _global_this_fetch(text):
+def _global_this_fetch(text, same_origin=False):
     """Whether a classic script's code reads this.fetch where "this" is the global object: outside
     every function body and every class member but its computed key. A "{" opens a function body
     after ")" whose "(" follows anything but if, for, while, switch, catch or with (a method or
     function head), and a class body after a class head. An arrow function's body keeps the
     enclosing this, and any other "{" is a block or object literal, where this is still the global
-    object."""
+    object. With same_origin, a relative literal passes as window.fetch's does (Copilot on #33,
+    c6c400b)."""
     code, stack = code_only(text, False), []   # entries: (kind, open index, _ClassBody or None)
+    relative = _relative_fetch(text, code)
     opener = _bracket_openers(code)
     for m in GLOBAL_THIS_FETCH.finditer(code):
         if m.group(0) == "}":
@@ -1016,7 +1044,9 @@ def _global_this_fetch(text):
         # Each class body between here and the top level must hold this point in a computed key.
         if all(body.in_key(stack[i + 1][1] if i + 1 < len(stack) else m.start())
                for i, (kind, _, body) in enumerate(stack) if kind == "class"):
-            return True
+            literal = FETCH_LITERAL.match(code, m.end()) if same_origin else None
+            if _grouped_this(code, m, opener) and not (literal and relative(literal)):
+                return True
     return False
 
 
@@ -1331,36 +1361,37 @@ def _scan_code(text, i, python, nested, html=False, ts=False):
     template's ${...} or a Python f-string's {...} runs, so it is scanned as code (Codex on #29).
     With nested set, stop at the "}" that closes the interpolation. Returns (code, next index)."""
     out, n, depth, brackets, spec = [], len(text), 0, 0, False
-    # The code scanned so far, kept up to date piece by piece rather than rebuilt at every "/"
-    # (which made a file with many slashes quadratic).
-    seen = {"text": "", "pieces": 0}
-    def scanned():
-        if seen["pieces"] > len(out):
-            seen["text"], seen["pieces"] = "", 0
-        seen["text"] += "".join(out[seen["pieces"]:])
-        seen["pieces"] = len(out)
-        return seen["text"]
+    # The code scanned so far, in a buffer that is only appended to and read from its end: a string
+    # rebuilt at every "/" copied the whole prefix each time (Copilot on #33, c6c400b).
+    buffer, seen = io.StringIO(), {"length": 0, "pieces": 0}
     def regex_can_start():
-        code = scanned()
-        if len(code) <= 2048:
-            return _regex_can_start(code, ts=ts)
+        buffer.seek(0, io.SEEK_END)
+        piece = "".join(out[seen["pieces"]:])
+        buffer.write(piece)
+        length = seen["length"] = seen["length"] + len(piece)
+        seen["pieces"] = len(out)
+        def span(start, end):
+            buffer.seek(start)
+            return buffer.read(end - start)
+        if length <= 2048:
+            return _regex_can_start(span(0, length), ts=ts)
         # The window ends at the last token, not in the whitespace after it: trailing whitespace is
         # measured on tails that double in size, so a long run of it costs its own length, not the
         # whole text's (Codex on #33, 58676c3).
         size = 2048
-        while size < len(code) and not code[-size:].strip():
+        while size < length and not span(length - size, length).strip():
             size *= 2
-        tail = code[-size:]
-        end = len(code) - (len(tail) - len(tail.rstrip()))
+        tail = span(max(0, length - size), length)
+        end = length - (len(tail) - len(tail.rstrip()))
         # A window too short to decide widens fourfold, so the context read is at most a few
         # times what the decision needs, never the whole text at every "/".
         size = 2048
         while end > size:
             try:
-                return _regex_can_start(code[end - size:end], window=True, ts=ts)
+                return _regex_can_start(span(end - size, end), window=True, ts=ts)
             except _NeedsMore:
                 size *= 4
-        return _regex_can_start(code[:end], ts=ts)
+        return _regex_can_start(span(0, end), ts=ts)
     if not python and not nested and i == 0 and text.startswith("#!"):
         # A leading hashbang line is a comment in JavaScript (Codex on #33, 21e209e).
         line = JS_LINE_END.search(text)
@@ -1473,8 +1504,7 @@ def _scan_code(text, i, python, nested, html=False, ts=False):
                 else:
                     j += 1
             if broken:
-                del out[mark:]
-                seen["text"], seen["pieces"] = "", 0   # rebuilt on next use
+                del out[mark:]   # never in the buffer yet: no "/" is read here inside a string
                 out.append(c)
                 i += 1
                 continue
@@ -2356,26 +2386,55 @@ SAFE_PREFIX = re.compile(r"^(?:/[^/\\\s]|\.{1,2}/)")
 URL_HOST = r"(?:(?i:https?|wss?|ftp):[/\\]*|[/\\]{2,})([^/\\\"'`\s>?#)]+)"
 
 
-# What may still follow URL_HOST's match inside a URL's userinfo: URL_HOST stops at ")" and quotes,
-# which a URL parser keeps in userinfo (https://alice:secret)rest@evil.example; Codex on #33, 8094a5a).
-# The run ends where an authority must (/ \ ? #), at whitespace, or at characters ordinary markup and
-# minified CSS put right after a URL (<a href="https://x">@me, url(https://x)}@media, ",").
-_USERINFO_TAIL = re.compile(r"[^/\\?#\s<>;,{}]{0,512}")
+# URL_HOST stops at ")", quotes and whitespace, which a URL parser keeps in userinfo
+# (https://alice:secret)rest;more@evil.example; Codex on #33, 8094a5a and 0defa41), so the rest of
+# the authority is read to where the URL itself must end: a "/", "?" or "#", or whatever closes the
+# value it is written in. A backslash is an escape there, or in HTML a "/": read on, which can only
+# mark a host as userinfo, never print a credential. Bounded, so each URL costs its neighbourhood.
+_AUTHORITY_LIMIT = 4096
+_AUTHORITY_REST = {
+    close: re.compile(r"(?s)(?:[^/?#\\" + close + r"]|\\[^/?#]?){0,%d}" % _AUTHORITY_LIMIT)
+    for close in ('"', "'", "`", r")\s", r">\s", "")}
+# The same inside an escaped quote (\"https://x\" in a string that writes HTML), which an escaped one closes.
+_AUTHORITY_REST_ESCAPED = {
+    close: re.compile(r"(?s)(?:[^/?#\\" + close + r"]|\\(?!" + close + r")[^/?#]?){0,%d}" % _AUTHORITY_LIMIT)
+    for close in "\"'`"}
+_URL_LEAD = re.compile(r"(?i)(?:(?:https?|wss?|ftp):[/\\]*|[/\\]{2,})$")
+# After a host's ":" comes a port, or a template's placeholder for one; anything else may be a password.
+_HOST_AND_PORT = re.compile(r"(?:\[[^\]]*\])?[^:]*(?::(?:\d*(?!\w)|\$?\{|%[sd(]|<).*)?$", re.S)
+
+
+def _authority_rest(match, group):
+    """What follows a URL_HOST match up to the end of its authority, or None past the bound."""
+    text, end = match.string, match.end(group)
+    lead = _URL_LEAD.sub("", text[match.start():match.start(group)]).rstrip()
+    if lead[-1:] in ('"', "'", "`"):
+        pattern = (_AUTHORITY_REST_ESCAPED if lead[-2:-1] == "\\" else _AUTHORITY_REST)[lead[-1]]
+    elif not lead.strip("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f") and not match.start():
+        pattern = _AUTHORITY_REST[""]   # the string is one URL: an attribute's value, a srcset candidate
+    elif re.search(r"(?i)url\(", lead):
+        pattern = _AUTHORITY_REST[r")\s"]
+    else:
+        pattern = _AUTHORITY_REST[r">\s"]   # an unquoted HTML value
+    rest = pattern.match(text, end).group(0)
+    return None if len(rest) >= _AUTHORITY_LIMIT else rest
 
 
 def _url_finding(match, group=1):
     """The finding for a URL_HOST match: the host (and port) only. Userinfo before the last "@"
     is a credential, and findings are printed to the Actions log and job summary, so it is dropped
     here, before reporting or matching an allow line (Copilot on #33, c6c400b). When an "@" follows
-    the match in the same authority run, the matched text may be part of a credential: only what
-    follows that run's last "@" is named, marked "userinfo@", so it can't match a plain host's allow
-    line (fails closed) and prints nothing before the "@"."""
-    authority = match.group(group)
-    tail = _USERINFO_TAIL.match(match.string, match.end(group)).group(0)
-    if "@" in tail:
-        host = re.match(r"[^/\\\"'`\s>?#)]*", tail.rpartition("@")[2]).group(0)
-        return f"absolute-url userinfo@{host.lower()}"
-    return f"absolute-url {authority.rpartition('@')[2].lower()}"
+    the match in the same authority, the matched text may be part of a credential: only what
+    follows the last "@" is named, marked "userinfo@", so it can't match a plain host's allow
+    line (fails closed) and prints nothing before the "@". When the authority's end is out of
+    reach, or what follows its ":" is no port, nothing of it is named."""
+    host, mark = match.group(group).rpartition("@")[2], ""
+    rest = _authority_rest(match, group)
+    if rest is not None and "@" in rest:
+        host, mark = re.match(r"[^/\\\"'`\s>?#)]*", rest.rpartition("@")[2]).group(0), "userinfo@"
+    if rest is None or not _HOST_AND_PORT.match(host):
+        return "absolute-url userinfo@(unreadable)"
+    return f"absolute-url {mark}{host.lower()}"
 # srcset is read by _srcset_urls alone: whitespace there separates a URL from its descriptor, so the
 # tab-dropping views here would join them into a host that doesn't exist (Codex on #33, e2f5acd).
 # A framework binding may wrap the value in braces or a second quote (JSX src={'https://x'}, Svelte
@@ -2917,25 +2976,55 @@ def _bracket_closes(code):
 
 
 _GLOBAL_NAMES = {"window", "self", "globalThis", "global", "top", "parent", "frames"}
-PAREN_FETCH_TAIL = re.compile(r"\)(?:\s*\??\.\s*(?:window|self|globalThis|global|top|parent|frames))*"
-                              r"\s*\??\.\s*fetch(?![" + JS_ID + r"])")
+# One "." after a global object, with TypeScript's non-null "!" before it (window!.fetch; Codex
+# security review on #33, 0defa41), and a chain of them (window.self.).
+_GLOBAL_OBJECT = r"(?:window|self|globalThis|global|top|parent|frames)"
+_GLOBAL_DOT = r"[\s!]*\??\.\s*"
+PAREN_FETCH_TAIL = re.compile(r"\)(?:" + _GLOBAL_DOT + _GLOBAL_OBJECT + r")*" + _GLOBAL_DOT + r"fetch(?![" + JS_ID + r"])")
+# A global object TypeScript reads at another type, which it erases: window as any, (self) as T.
+GLOBAL_CAST = re.compile(r"(?<![" + JS_ID + r".])" + _GLOBAL_OBJECT + r"(?:" + _GLOBAL_DOT + _GLOBAL_OBJECT
+                         + r")*(?=[\s)!])[\s)!]*(?<![" + JS_ID + r"])(as|satisfies)(?![" + JS_ID + r"])")
 JS_ID_CHAR = re.compile("[" + JS_ID + "]")
 PAREN_GLOBAL_LOOKBACK = 2000
 
 
+def _global_cast_closes(code):
+    """The ")" of each group holding a cast global object directly: (window as any), whatever the
+    type spells (Codex security review on #33, 0defa41)."""
+    casts = [m.start(1) for m in GLOBAL_CAST.finditer(code)]
+    if not casts:
+        return set()
+    closes, found, stack, k = _bracket_closes(code), set(), [], 0
+    for m in re.finditer(r"[()\[\]{}]|$", code):
+        while k < len(casts) and casts[k] < m.start():
+            if stack:
+                found.add(closes.get(stack[-1]))
+            k += 1
+        if m.group(0) in ("(", "[", "{"):
+            stack.append(m.start())
+        elif m.group(0) and stack:
+            stack.pop()
+    return found
+
+
 def _paren_global_fetch(code):
     """(globalThis).fetch, ((window)).fetch, (window.self).fetch, (0, window).fetch: from each ")"
-    before a .fetch, walk back over parentheses, dots and whitespace; a global name in that run
-    makes the receiver global (Codex security review on #33, 8094a5a). Whatever precedes the run
+    before a .fetch, walk back over parentheses, dots, "!" and whitespace; a global name in that
+    run, or the close of a cast one, makes the receiver global (Codex security review on #33,
+    8094a5a and 0defa41). Whatever precedes the run
     (a call's arguments too) still counts, which can only flag, never hide. Bounded per reference,
     so a long run costs linear time; past the bound it fails closed."""
+    casts = None
     for m in PAREN_FETCH_TAIL.finditer(code):
+        casts = _global_cast_closes(code) if casts is None else casts
         i = m.start()
         while i >= 0:
             if m.start() - i > PAREN_GLOBAL_LOOKBACK:
                 return True
             c = code[i]
-            if c in "().?" or c.isspace():
+            if i in casts:
+                return True
+            if c in "().?!" or c.isspace():
                 i -= 1
             elif JS_ID_CHAR.match(c):
                 j = i
@@ -2957,32 +3046,51 @@ BODY_ON_LINE = re.compile(r"[ \t]*\{")
 TYPE_AFTER = re.compile(r"\s*:")
 
 
-MEMBER_LIST_LOOKBACK = 400
-NOT_A_MEMBER_LIST = re.compile(r"(?<![\w$])case(?![\w$])|(?<!\?)\?(?![.?])")
+MEMBER_TOKEN = re.compile(r"[()\[\]{}:;,*]|(?<!\?)\?(?![.?])|\?(?=\.\d)|(?<![" + JS_ID + r".#])case(?![" + JS_ID + r"])")
 
 
-def _member_list(code, j):
-    """Whether the "," or "*" at j can begin a class, object or interface member: the text back to
-    the nearest "{", "}", ";" or ":" holds no "case" and no conditional "?". So case 0, fetch(u):
-    and ok ? 2 * fetch(u) : 0 stay calls (Copilot on #33, c6c400b), while { a: x?.y, fetch(id) {} }
-    and interface { a: string, fetch(id): T } stay members. Bounded, so each reference costs only
-    its neighbourhood; past the bound it isn't a member, which can only flag, never hide."""
-    k = j - 1
-    while k >= 0 and j - k <= MEMBER_LIST_LOOKBACK and code[k] not in "{};:":
-        k -= 1
-    if k >= 0 and j - k > MEMBER_LIST_LOOKBACK:
-        return False
-    return not NOT_A_MEMBER_LIST.search(code, k + 1, j)
+def _not_members(code):
+    """The positions of each "," and "*" in code that can't begin a class, object or interface
+    member, in one pass: those inside parentheses or square brackets, in a case clause before its
+    ":", or in a conditional between its "?" and ":". So case f({a: 0}), fetch(u): and
+    ok ? 2 * fetch(u) : 0 stay calls (Copilot on #33, c6c400b; Codex on #33, 0defa41), while
+    { a: x?.y, fetch(id) {} } and interface { a?: string, fetch(id): T } stay members. Each bracket
+    has its own state, so nothing nested hides what encloses it."""
+    found, stack = set(), []
+    inside, case, conditionals = "", False, 0
+    for m in MEMBER_TOKEN.finditer(code):
+        c = m.group(0)
+        if c in ("(", "[", "{"):
+            stack.append((inside, case, conditionals))
+            inside, case, conditionals = c, False, 0
+        elif c in (")", "]", "}"):
+            if stack:
+                inside, case, conditionals = stack.pop()
+        elif c == ";":
+            case, conditionals = False, 0
+        elif c == "?":
+            conditionals += 1
+        elif c == ":":
+            if conditionals:
+                conditionals -= 1
+            else:
+                case = False
+        elif c == "case":
+            case = True
+        elif case or conditionals or inside in ("(", "["):
+            found.add(m.start())
+    return found
 
 
-def _method_definition(code, start, closes=None):
+def _method_definition(code, start, closes, not_members):
     """A bare fetch(...) at start that defines a method rather than calling one: a body follows the
     parameters on the same line (fetch(id) { ... }), or a type follows them (fetch(id: string): T;),
     and it begins a class, object or interface member. c ? fetch(u) : x and { r: fetch(u) } are
     still calls (fresh-context review, HO-LYD-20261202-4P34). An optional member (fetch?(id): T;)
     counts too; read as JS, "fetch ? (u) : v" only tests fetch, so another reference is needed to
-    call it, and that one is still flagged. closes is _paren_closes(code), built once per file, so
-    each reference costs only its own neighbourhood (Codex security review on #33, d3beeb7)."""
+    call it, and that one is still flagged. closes is _paren_closes(code) and not_members
+    _not_members(code), built once per file, so each reference costs only its own neighbourhood
+    (Codex security review on #33, d3beeb7)."""
     if code[start:start + 5] != "fetch":
         return False
     # A TypeScript optional member (fetch?(id): T;) too. "?." stays a call: the "(" must follow "?".
@@ -2995,10 +3103,8 @@ def _method_definition(code, start, closes=None):
     member = j < 0 or code[j] in "{};,*" or METHOD_MODIFIER.search(code[max(0, j - 15):j + 1])
     if not member:
         return False
-    if code[j] in ",*" and not _member_list(code, j):
+    if j in not_members:
         return False
-    if closes is None:
-        closes = _paren_closes(code)
     close = closes.get(paren.end() - 1)
     if close is None:
         return False
@@ -3006,46 +3112,51 @@ def _method_definition(code, start, closes=None):
     return bool(BODY_ON_LINE.match(code, close + 1) or TYPE_AFTER.match(code, close + 1))
 
 
+def _relative_fetch(text, code):
+    """A test for a match whose group 2 is the digest of a fetch's literal argument and group 3 the
+    "," ")" or "+" after it: whether same_origin_fetch lets it pass. What it reads is built once,
+    on the first question."""
+    built = {}
+    def relative(m):
+        if not built:
+            built["literals"], built["brackets"] = _literal_values(text), _bracket_closes(code)
+        values = built["literals"].get(int(m.group(2), 16), set())
+        # A bare literal must be relative; one that something is appended to ('/api/' + route)
+        # must also pin the path, so the concatenation can't spell "//host" or "api:x".
+        safe = SAFE_PREFIX if m.group(3) == "+" else None
+        # Interpolated templates never reach here: their emptied form isn't a bare digest.
+        # Quotes are already unescaped, so a backslash left is an escape JS would decode
+        # ('https\x3a//host'): fail closed rather than classify the spelling (Codex on #33).
+        # A URL parser drops tabs, newlines and leading controls ('\x01https:', 'h\ttps:'), so
+        # any control character fails closed too (Codex security review on #33).
+        return bool(values) and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or URL_CONTROLS.search(v)
+                                        or (safe and not safe.search(v)) for v in values) \
+            and not (safe and _replaces_value(code, m.end(), built["brackets"]))
+    return relative
+
+
 def _offline_script(text, same_origin, html=False, ts=False):
     code = code_only(text, False, html, ts)
-    found = []
-    literals = None
-    approved = set()
-    brackets = None
+    found, approved, relative = [], set(), _relative_fetch(text, code)
     # Built once per file, not per reference (Codex security review on #33, d3beeb7).
-    parens = _paren_closes(code) if "fetch" in code else {}
+    parens, not_members = (_paren_closes(code), _not_members(code)) if "fetch" in code else ({}, ())
     # window.fetch, window?.fetch and fetch?.() are the same call (Codex on #33).
     # So are global.fetch (Node's alias of globalThis) and chained receivers (window.self.fetch,
     # top.fetch; Codex on #33, a098f20).
     # Not after "." or "?." (a method of some other object), but after "?" or "??" it is a call.
-    for m in re.finditer(r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
-        if _method_definition(code, m.start(), parens):
+    for m in re.finditer(r"(?<![" + JS_ID + r".])(?<!\?\.)(?:" + _GLOBAL_OBJECT + _GLOBAL_DOT + r")*fetch\s*(?:\?\.\s*)?\(\s*(\"([0-9a-f]{8})\"\s*([,)+]))?", code):
+        if _method_definition(code, m.start(), parens, not_members):
             approved.add(m.start())
             continue
-        if same_origin and m.group(2):
-            literals = literals if literals is not None else _literal_values(text)
-            values = literals.get(int(m.group(2), 16), set())
-            # A bare literal must be relative; one that something is appended to ('/api/' + route)
-            # must also pin the path, so the concatenation can't spell "//host" or "api:x".
-            safe = SAFE_PREFIX if m.group(3) == "+" else None
-            # Interpolated templates never reach here: their emptied form isn't a bare digest.
-            # Quotes are already unescaped, so a backslash left is an escape JS would decode
-            # ('https\x3a//host'): fail closed rather than classify the spelling (Codex on #33).
-            # A URL parser drops tabs, newlines and leading controls ('\x01https:', 'h\ttps:'), so
-            # any control character fails closed too (Codex security review on #33).
-            if values and not any(NOT_RELATIVE.search(v) or "${" in v or "\\" in v or URL_CONTROLS.search(v)
-                                  or (safe and not safe.search(v))
-                                  for v in values) \
-                    and not (safe and _replaces_value(
-                        code, m.end(), (brackets := brackets if brackets is not None else _bracket_closes(code)))):
-                approved.add(m.start())
-                continue
+        if same_origin and m.group(2) and relative(m):
+            approved.add(m.start())
+            continue
         found.append("fetch")
     # Any other reference to fetch is network use too, called or not: fetch!(u), fetch<T>(u),
     # (fetch as any)(u), const f = window.fetch (Codex security review on #33, 2367ade). Only a
     # same-origin call approved above passes.
-    if any(r.start() not in approved and not _method_definition(code, r.start(), parens) for r in re.finditer(
-            r"(?<![" + JS_ID + r".])(?<!\?\.)(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch(?![" + JS_ID + r"])", code)):
+    if any(r.start() not in approved and not _method_definition(code, r.start(), parens, not_members) for r in re.finditer(
+            r"(?<![" + JS_ID + r".])(?<!\?\.)(?:" + _GLOBAL_OBJECT + _GLOBAL_DOT + r")*fetch(?![" + JS_ID + r"])", code)):
         found.append("fetch")
     # An escaped identifier (f\u0065tch) names whatever it spells: fail closed rather than decode
     # (Codex security review on #33, 2367ade). Strings, comments and regexes are already gone.
@@ -3058,7 +3169,7 @@ def _offline_script(text, same_origin, html=False, ts=False):
         found.append("fetch")
     # (fetch)(...) and (globalThis.fetch)(...): grouping leaves a direct call (Codex security review
     # on #33). Always flagged, same_origin_fetch or not.
-    if re.search(r"\(\s*(?:(?:window|self|globalThis|global|top|parent|frames)\s*\??\.\s*)*fetch\s*\)\s*(?:\?\.\s*)?\(", code):
+    if re.search(r"\(\s*(?:" + _GLOBAL_OBJECT + _GLOBAL_DOT + r")*fetch\s*\)\s*(?:\?\.\s*)?\(", code):
         found.append("fetch")
     for api in OFFLINE_JS_APIS:
         if re.search(r"(?<![" + JS_ID + r"])" + api + r"(?![" + JS_ID + r"])", code):
@@ -3525,20 +3636,17 @@ def _script_data_end(text, i):
     The tokenizer's escape states are followed (Codex on #33, ac356c7): after "<!--" a "<script"
     enters the double-escaped state, where "</script" only returns to the escaped state, and
     "-->" returns to plain script data from either."""
-    # Only "-->" leaves an escaped state here ("--!>" does not, unlike in a comment). It is found
-    # with str.find, kept until passed, so the walk stays linear.
-    state, dashes, m = 0, -2, None   # state: 0 script data, 1 escaped, 2 double-escaped
-    searched = False
-    while True:
-        if dashes != -1 and dashes < i:
-            dashes = text.find("-->", i)
-        if not searched or (m and m.start() < i):
-            m, searched = SCRIPT_DATA_TOKEN.search(text, i), True
-        if dashes >= 0 and (not m or dashes < m.start()):
-            state, i = 0, dashes + 3
-            continue
-        if not m:
-            break
+    # Only "-->" leaves an escaped state here ("--!>" does not, unlike in a comment). It is looked for
+    # in an escaped state only, and only up to the next token, so the walk stays linear over a page
+    # of many scripts too (Copilot on #33, c6c400b).
+    state = 0   # 0 script data, 1 escaped, 2 double-escaped
+    m = SCRIPT_DATA_TOKEN.search(text, i)
+    while m:
+        if state:
+            dashes = text.find("-->", i, m.start())
+            if dashes >= 0:
+                state, i = 0, dashes + 3
+                continue
         if m.group(1):
             if not state:
                 state = 1
@@ -3551,6 +3659,7 @@ def _script_data_end(text, i):
             if state == 1:
                 state = 2
             i = m.end()
+        m = SCRIPT_DATA_TOKEN.search(text, i)
     return len(text)
 
 
@@ -3770,7 +3879,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     if isinstance(payload, list):
                         bodies.append(tuple(payload))
                         if not framework and any(k != "module" for k in script_kinds(attrs)) \
-                                and any(_global_this_fetch(r) for r in payload):
+                                and any(_global_this_fetch(r, same_origin) for r in payload):
                             notes.append("fetch")
                     elif payload:
                         notes.append(payload[0])
@@ -3918,7 +4027,7 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                     # the global fetch (Codex on #33, 7d69bf1); a module's top-level this is
                     # undefined, and inside a function or class it is something else.
                     if not framework and any(k != "module" for k in kinds) and \
-                            any(_global_this_fetch(b) for b in ([script.group(2), parsed] if foreign else [script.group(2)])):
+                            any(_global_this_fetch(b, same_origin) for b in ([script.group(2), parsed] if foreign else [script.group(2)])):
                         notes.append("fetch")
             # Handlers quoted or not (<body onload=fetch(u)>; Codex on #33).
             if framework:
@@ -4992,7 +5101,8 @@ def offline_promise(root, config, policy):
                                  lower.endswith(OFFLINE_MARKUP_EXT),
                                  next((f for f in ("svelte", "vue") if lower.endswith("." + f)), None),
                                  lower.endswith((".jsx", ".tsx")), xml=lower.endswith(".svg"))
-            if lower.endswith(".js") and "fetch" not in found and _classic_script(text) and _global_this_fetch(text):
+            if lower.endswith(".js") and "fetch" not in found and _classic_script(text) \
+                    and _global_this_fetch(text, same_origin):
                 found.append("fetch")
         elif lower.endswith(OFFLINE_CSS_EXT):
             text = read(path)
