@@ -2459,16 +2459,29 @@ def _url_finding(match, group=1, leads=None):
     if rest is None or encoded or not _HOST_AND_PORT.match(host):
         return "absolute-url userinfo@(unreadable)"
     return f"absolute-url {mark}{host.lower()}"
+
+
 def _without_credentials(found, leads):
     """found, with any plain host that is how a credential begins renamed. One text is read decoded
     several ways, and a reading that doesn't apply to it can drop the "@" or end the value early
     (alice:1234\\40 host as JS), so what one reading marks, no other may print."""
-    leads = tuple(lead for lead in leads if lead)
+    # Looked up in sorted order, not compared pairwise: a page can hold thousands of each (Codex on
+    # #33, f45114b). What starts with a string sorts right after it; and with every lead that
+    # continues a shorter one dropped, a lead the host continues can only be the one sorted before it.
+    leads = sorted(lead for lead in leads if lead)
+    shortest = []
+    for lead in leads:
+        if not shortest or not lead.startswith(shortest[-1]):
+            shortest.append(lead)
     def safe(what):
         host = what.partition("absolute-url ")[2]
-        if not host or host.startswith("userinfo@") or not any(host.startswith(x) or x.startswith(host) for x in leads):
+        if not host or host.startswith("userinfo@"):
             return what
-        return "absolute-url userinfo@(unreadable)"
+        longer, shorter = bisect.bisect_left(leads, host), bisect.bisect_right(shortest, host)
+        if (longer < len(leads) and leads[longer].startswith(host)
+                or shorter and host.startswith(shortest[shorter - 1])):
+            return "absolute-url userinfo@(unreadable)"
+        return what
     return [safe(what) for what in found] if leads else found
 
 
@@ -4265,9 +4278,10 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
                                     for api in _absolute_urls(part)))
         # A JS body's string escapes are decoded before a URL in it is loaded (<script>s.src =
         # '\150ttps://x'</script>; Codex security review on #33, 571bc1a).
+        known = set(found)
         found += list(dict.fromkeys(api for part in dict.fromkeys(parts) if "\\" in part
                                     for unescaped in [_js_unescape(part)] if unescaped != part
-                                    for api in _absolute_urls(unescaped) if api not in found))
+                                    for api in _absolute_urls(unescaped) if api not in known))
     else:
         found = _offline_script(text, same_origin)
         # JSX text isn't JS: its apostrophes (Don't ... it's) would pair up as a string and hide the
@@ -4349,7 +4363,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
     if not markup and "\\" in text:
         unescaped = _js_unescape_outside_jsx_attrs(text) if jsx else _js_unescape(text)
         if unescaped != text:
-            found += [f for f in _absolute_urls(unescaped) if f not in found]
+            known = set(found)   # not the list: a file can name thousands of hosts
+            found += [f for f in _absolute_urls(unescaped) if f not in known]
     # In an XML document a <style>'s text, like any text, reaches CSS with the DOCTYPE's entities
     # expanded (@import "&scheme;&rest;"; Codex security review on #33, 49132c7): the document
     # is read once more with them expanded, which can only add. Past the budget it fails closed.
@@ -4362,7 +4377,8 @@ def _offline_web(text, same_origin, markup, framework=None, jsx=False, depth=0, 
             if expanded != text:
                 found += _absolute_urls(expanded)
     if RAW_HTML_SINK.search(text):
-        found += [f for f in _raw_html_literals(text, same_origin, depth, markup, textarea if markup else True, framework if markup else None) if f not in found]
+        known = set(found)
+        found += [f for f in _raw_html_literals(text, same_origin, depth, markup, textarea if markup else True, framework if markup else None) if f not in known]
     return found + _data_imports(text, same_origin, depth)
 
 

@@ -5,9 +5,11 @@ tests/test_offline.py: forbidden network imports with a scoped exception, and ge
 loads nothing from outside. The runtime half (socket denial in a fresh process) stays in Fathom.
 """
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import tempfile
 import time
@@ -4016,3 +4018,35 @@ class CodexReview3009ea8(unittest.TestCase):
         (self.repo / ".git/index").write_bytes(b"not an index")
         with self.assertRaisesRegex(kit.KitError, "git ls-files failed"):
             self.run_module()
+
+
+class CodexReviewf45114b(unittest.TestCase):
+    """Codex's code review of f45114b: many distinct URLs in one file stay linear, and the indexed
+    credential lookup renames exactly the hosts the pairwise one did."""
+
+    grows_linearly = CodexReview0defa41.grows_linearly
+
+    def test_many_distinct_credentials_stay_linear(self):
+        # 4973325602: every host was compared with every credential prefix in the file.
+        for url in ("https://user{i}:1234@cdn.example/x", "https://user{i}:1234@h{i}.example/x"):
+            with self.subTest(url=url):
+                self.grows_linearly(lambda n: kit._absolute_urls(
+                    "".join('<img src="' + url.format(i=i) + '">\n' for i in range(n))), 1000)
+
+    def test_the_indexed_lookup_matches_the_pairwise_one(self):
+        def pairwise(found, leads):
+            leads = [lead for lead in leads if lead]
+            def safe(what):
+                host = what.partition("absolute-url ")[2]
+                if not host or host.startswith("userinfo@") or not any(
+                        host.startswith(x) or x.startswith(host) for x in leads):
+                    return what
+                return "absolute-url userinfo@(unreadable)"
+            return [safe(what) for what in found]
+        words = ["".join(w) for n in range(1, 5) for w in itertools.product("a.:", repeat=n)] + ["a\uffff", "\U0010ffff"]
+        found = ["absolute-url " + w for w in words] + ["fetch", "absolute-url userinfo@a", "absolute-url "]
+        chosen = random.Random(33)
+        for size in (0, 1, 2, 3, 8, 30):
+            for _ in range(60):
+                leads = set(chosen.sample(words, size)) | ({""} if chosen.random() < 0.3 else set())
+                self.assertEqual(kit._without_credentials(found, leads), pairwise(found, leads), leads)
